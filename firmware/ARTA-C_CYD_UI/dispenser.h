@@ -1,0 +1,39 @@
+// Mekanisme dispenser di layar CYD: 3 servo, jadwal, stok blister, verifikasi minum obat lewat ESP32-CAM.
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include <time.h>
+
+// Waktu lokal tanpa menunggu; false bila jam belum sinkron. Pengganti getLocalTime(t, 0),
+// yang sesekali gagal palsu (millis() berganti) sehingga jam di layar berkedip "--:--".
+static inline bool jam_lokal(struct tm *t) {
+  time_t n = time(nullptr);
+  localtime_r(&n, t);
+  return t->tm_year > 116;
+}
+
+#define TOTAL_OBAT 28
+#define KOLOM      4
+#define BARIS      7
+
+enum { DS_SIAP = 0, DS_KELUAR = 1, DS_TUNGGU = 2, DS_HABIS = 3 };
+
+typedef struct {
+  char mode;             // 'A' otomatis | 'M' manual
+  int  used, taken;      // kantong terpakai & yang terverifikasi diminum
+  int  state;            // DS_*
+  char next[8];          // jadwal berikutnya "HH:MM"
+} disp_status_t;
+
+void disp_init(void);                      // panggil paling awal di setup()
+void disp_tick(void);                      // panggil di loop(), tidak memblokir lama
+void disp_cmd(const char *cmd);            // "MODE,A" | "MODE,M" | "DISP" | "TAKE" | "RESET" | "EJECT"
+void disp_status(disp_status_t *out);
+bool disp_uji(int kolom, float sudut);     // uji servo horizontal: sudut 60..120, atau kolom 1..4, atau 0 0 = sapu semua
+
+// disediakan link.cpp
+void link_bip(uint8_t jumlah);             // bunyikan buzzer di ESP32-CAM
+void link_watch(uint32_t id, uint8_t kantong);   // id 0 = hentikan
+uint8_t link_watch_status(uint32_t id);    // WATCH_* untuk sesi id
+bool link_cam_ok(void);
+void link_msg(const char *id_text);        // toast + dicatat ke RTDB

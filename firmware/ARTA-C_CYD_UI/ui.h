@@ -8,7 +8,8 @@ typedef enum {
 
 typedef enum {   // aksi dari tombol layar -> logika aplikasi
   UI_ACT_READY, UI_ACT_SNOOZE, UI_ACT_TAKE_NOW, UI_ACT_CALL_PMO, UI_ACT_REFILL_START,
-  UI_ACT_CALIBRATE, UI_ACT_ENROLL_FACE, UI_ACT_LANGUAGE, UI_ACT_HOME
+  UI_ACT_CALIBRATE, UI_ACT_ENROLL_FACE, UI_ACT_LANGUAGE, UI_ACT_HOME,
+  UI_ACT_CANCEL, UI_ACT_WIFI, UI_ACT_DEVICE_ID, UI_ACT_OPEN_ALARM, UI_ACT_OPEN_REFILL, UI_ACT_MODE
 } ui_action_t;
 
 typedef struct {
@@ -30,6 +31,9 @@ typedef struct {
   int streak;
   char wifi[24];
   char device_id[20];
+  int cur_cell;           // sel blister yang sedang dikeluarkan (-1 = ikuti disp_i, mode demo)
+  bool online;            // ESP32-C3 terhubung
+  bool autonomous;        // mode C3: true = otomatis (ikut jadwal), false = manual
   bool lang_id;           // false = English, true = Bahasa Indonesia
 } ui_state_t;
 
@@ -40,3 +44,7 @@ ui_state_t *ui_state(void);
 void ui_refresh(void);                  // tulis ulang label dari state
 void ui_ppg_push(int16_t sample);       // satu sampel gelombang PPG (0..100)
 void ui_set_action_cb(void (*cb)(ui_action_t));
+void ui_toast(const char *msg);         // pesan singkat di bawah layar (hilang sendiri ~2 dtk)
+typedef enum { UI_SWIPE_LEFT, UI_SWIPE_RIGHT, UI_SWIPE_UP, UI_SWIPE_DOWN } ui_swipe_t;
+void ui_swipe(ui_swipe_t dir);          // pindah layar menurut peta 2D (lihat ui.cpp)
+extern volatile bool ui_swiped;         // true bila sentuhan terakhir adalah geseran (bukan ketukan)

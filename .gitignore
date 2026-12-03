@@ -33,3 +33,11 @@ film/audio/*.wav
 .DS_Store
 Thumbs.db
 *.log
+
+# ── rahasia perangkat (jangan di-commit) ──
+firmware/EspCam/secrets.h
+
+# ── firmware: berisi kata sandi / hasil build ──
+firmware/**/arta_config.h
+firmware/**/build/
+firmware/EspCam/supabase/.temp/

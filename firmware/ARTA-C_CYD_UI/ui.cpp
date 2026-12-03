@@ -2,6 +2,7 @@
 // Layar dibangun saat ditampilkan dan layar lama dihapus, supaya muat di LV_MEM_SIZE 48 KB.
 #include "ui.h"
 #include "ui_img.h"
+#include "logo_img.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -151,7 +152,16 @@ static lv_obj_t *image(lv_obj_t *p, const lv_img_dsc_t *src, int x, int y) {
 }
 
 static void on_btn(lv_event_t *e) {
+  if (ui_swiped) return;   // geseran, bukan ketukan
   if (act_cb) act_cb((ui_action_t)(intptr_t)lv_event_get_user_data(e));
+}
+
+// jadikan objek (kartu) bisa diketuk, dengan efek menekan
+static void tappable(lv_obj_t *o, ui_action_t a) {
+  lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_transform_width(o, -3, LV_STATE_PRESSED);
+  lv_obj_set_style_transform_height(o, -3, LV_STATE_PRESSED);
+  lv_obj_add_event_cb(o, on_btn, LV_EVENT_CLICKED, (void *)(intptr_t)a);
 }
 
 static lv_obj_t *button(lv_obj_t *p, int x, int y, int w, int h, const char *t, ui_action_t a, int kind) {
@@ -233,21 +243,79 @@ static lv_obj_t *ring(lv_obj_t *p, int x, int y, int d, int w, lv_color_t c, int
 }
 
 // ------------------------------------------------------------------ layar
+// ---- splash beranimasi: logo ARTA-C dirakit per lapisan (aset: logo_img.c, dibuat ui3d/buat_logo_lvgl.py)
+static void a_opa(void *o, int32_t v)  { lv_obj_set_style_img_opa((lv_obj_t *)o, (lv_opa_t)v, 0); }
+static void a_pulse(void *o, int32_t v) { lv_obj_set_style_img_opa((lv_obj_t *)o, (lv_opa_t)v, 0); }   // fungsi terpisah: tidak membatalkan animasi a_opa
+static void a_zoom(void *o, int32_t v) { lv_img_set_zoom((lv_obj_t *)o, (uint16_t)v); }
+static void a_y(void *o, int32_t v)    { lv_obj_set_y((lv_obj_t *)o, v); }
+static void a_topa(void *o, int32_t v) { lv_obj_set_style_text_opa((lv_obj_t *)o, (lv_opa_t)v, 0); }
+static void a_bar(void *o, int32_t v)  { lv_bar_set_value((lv_obj_t *)o, v, LV_ANIM_OFF); }
+
+static void anim(void *o, lv_anim_exec_xcb_t cb, int from, int to, int ms, int delay, lv_anim_path_cb_t path = lv_anim_path_ease_out,
+                 bool loop = false) {
+  lv_anim_t a;
+  lv_anim_init(&a);
+  lv_anim_set_var(&a, o);
+  lv_anim_set_exec_cb(&a, cb);
+  lv_anim_set_values(&a, from, to);
+  lv_anim_set_time(&a, ms);
+  lv_anim_set_delay(&a, delay);
+  lv_anim_set_path_cb(&a, path);
+  if (loop) {
+    lv_anim_set_playback_time(&a, ms);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+  }
+  lv_anim_start(&a);
+}
+
+// lapisan logo: awalnya transparan, lalu muncul (opsional zoom dari tengah / meluncur dari dy)
+static lv_obj_t *layer(lv_obj_t *p, const lv_img_dsc_t *src, int x, int y, int delay, int ms, int zoom0, int dy) {
+  lv_obj_t *im = image(p, src, x, y);
+  lv_obj_set_style_img_opa(im, LV_OPA_TRANSP, 0);
+  anim(im, a_opa, 0, 255, ms, delay);
+  if (zoom0) {
+    lv_img_set_pivot(im, src->header.w / 2, src->header.h / 2);
+    lv_img_set_antialias(im, true);
+    lv_img_set_zoom(im, zoom0);
+    anim(im, a_zoom, zoom0, 256, ms + 250, delay, lv_anim_path_overshoot);
+  }
+  if (dy) anim(im, a_y, y + dy, y, ms + 350, delay, lv_anim_path_bounce);
+  return im;
+}
+
 static void build_boot(lv_obj_t *s) {
-  image(s, &pil_100, 110, 26);
-  lv_obj_t *t = label(s, 0, 128, "ARTA-C", &pj_800_30, C_INK);
-  lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 128);
+  layer(s, &lg_shield, LG_SHIELD_X, LG_SHIELD_Y, 0, 400, 190, 0);
+  layer(s, &lg_lungs, LG_LUNGS_X, LG_LUNGS_Y, 250, 400, 140, 0);
+  layer(s, &lg_pill_t, LG_PILL_T_X, LG_PILL_T_Y, 650, 250, 0, -34);   // dua belahan kapsul menyatu
+  layer(s, &lg_pill_b, LG_PILL_B_X, LG_PILL_B_Y, 650, 250, 0, 34);
+  layer(s, &lg_dot, LG_DOT_X, LG_DOT_Y, 1050, 300, 60, 0);
+  lv_obj_t *a1 = layer(s, &lg_arc1, LG_ARC1_X, LG_ARC1_Y, 1200, 300, 0, 0);
+  lv_obj_t *a2 = layer(s, &lg_arc2, LG_ARC2_X, LG_ARC2_Y, 1350, 300, 0, 0);
+  anim(a1, a_pulse, 255, 70, 800, 1700, lv_anim_path_ease_in_out, true);   // sinyal berdenyut terus
+  anim(a2, a_pulse, 255, 70, 800, 1950, lv_anim_path_ease_in_out, true);
+  struct { const lv_img_dsc_t *d; int x, y; } ch[] = {
+    { &lg_ch_a1, LG_CH_A1_X, LG_CH_A1_Y }, { &lg_ch_r, LG_CH_R_X, LG_CH_R_Y }, { &lg_ch_t, LG_CH_T_X, LG_CH_T_Y },
+    { &lg_ch_a2, LG_CH_A2_X, LG_CH_A2_Y }, { &lg_ch_d, LG_CH_D_X, LG_CH_D_Y }, { &lg_ch_c, LG_CH_C_X, LG_CH_C_Y } };
+  for (int i = 0; i < 6; i++) {                                                // huruf muncul berurutan dari bawah
+    lv_obj_t *im = layer(s, ch[i].d, ch[i].x, ch[i].y, 1500 + i * 110, 300, 0, 0);
+    anim(im, a_y, ch[i].y + 10, ch[i].y, 400, 1500 + i * 110);
+  }
   lv_obj_t *sub = label(s, 0, 0, TX("Smart TB medication companion", "Pendamping minum obat TB"), &pj_600_11, C_INK2);
-  lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 166);
+  lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 168);
+  lv_obj_set_style_text_opa(sub, LV_OPA_TRANSP, 0);
+  anim(sub, a_topa, 0, 255, 400, 2300);
   lv_obj_t *bar = lv_bar_create(s);
   lv_obj_set_pos(bar, 90, 194);
   lv_obj_set_size(bar, 140, 5);
-  lv_bar_set_value(bar, 70, LV_ANIM_ON);
+  lv_bar_set_value(bar, 0, LV_ANIM_OFF);
   lv_obj_set_style_bg_color(bar, lv_color_white(), LV_PART_MAIN);
   lv_obj_set_style_bg_opa(bar, LV_OPA_20, LV_PART_MAIN);
   lv_obj_set_style_bg_color(bar, C_BLUE, LV_PART_INDICATOR);
+  anim(bar, a_bar, 0, 100, 2600, 2300, lv_anim_path_ease_in_out);
   lv_obj_t *c = label(s, 0, 0, TX("Connecting to ARTA-C cloud...", "Menghubungkan ke cloud ARTA-C..."), &pj_600_10, C_MUT);
   lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 206);
+  lv_obj_set_style_text_opa(c, LV_OPA_TRANSP, 0);
+  anim(c, a_topa, 0, 255, 400, 2500);
 }
 
 static void build_home(lv_obj_t *s) {
@@ -278,6 +346,8 @@ static void build_home(lv_obj_t *s) {
   chip(c2, 10, 7, "BLISTER", C_BLUE);
   l_left = label(c2, 10, 20, "", &pj_800_22, C_INK);
   label(c2, 10, 45, TX("left of 28", "sisa dari 28"), &pj_600_10, C_INK2);
+  tappable(h, UI_ACT_OPEN_ALARM);     // ketuk kartu dosis berikut -> layar alarm
+  tappable(c2, UI_ACT_OPEN_REFILL);   // ketuk kartu blister -> isi ulang
   lv_obj_t *c3 = card(s, 188, 168, 122, 62, false);
   image(c3, &centang_44, 70, 9);
   chip(c3, 10, 7, TX("THIS WEEK", "MINGGU INI"), C_OK);
@@ -355,10 +425,11 @@ static void build_face(lv_obj_t *s) {
   label(s, 244, 116, TX("Matching\nregistered\npatient...", "Mencocokkan\nwajah\npasien..."), &pj_600_10, C_INK2);
   label(s, 172, 182, TX("Photo kept only as proof\nof intake for your PMO.", "Foto hanya disimpan sebagai\nbukti minum untuk PMO."),
         &pj_600_10, C_MUT);
+  button(s, 172, 208, 138, 22, TX("Cancel", "Batal"), UI_ACT_CANCEL, 1);
 }
 
 static void build_ppg(lv_obj_t *s) {
-  topbar(s, TX("Step 2 of 3", "Langkah 2/3"), C_INK2, TX("* finger detected", "* jari terdeteksi"));
+  topbar(s, TX("Step 2 of 3", "Langkah 2/3"), C_INK2, TX("* place finger on sensor", "* letakkan jari di sensor"));
   lv_obj_t *h = card(s, 10, 32, 300, 96, true);
   image(h, &jantung_92, 4, 2);
   chip(h, 102, 9, TX("HEART RATE", "DETAK JANTUNG"), C_BLUE);
@@ -474,16 +545,11 @@ static void build_settings(lv_obj_t *s) {
   lv_obj_set_style_text_color(v, C_INK2, 0);
   lv_obj_align(v, LV_ALIGN_TOP_RIGHT, -12, 11);
   row(s, 12, 32, 296, TX("Language", "Bahasa"), S.lang_id ? "Bahasa" : "English", C_BLUE, UI_ACT_LANGUAGE);
-  row(s, 12, 66, 296, "Wi-Fi", S.wifi, C_OK, (ui_action_t)-1);
-  lv_obj_t *r = row(s, 12, 100, 296, TX("Alarm volume", "Volume alarm"), NULL, C_INK, (ui_action_t)-1);
-  lv_obj_t *sw = lv_switch_create(r);
-  lv_obj_set_size(sw, 34, 18);
-  lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -8, 0);
-  lv_obj_add_state(sw, LV_STATE_CHECKED);
-  lv_obj_set_style_bg_color(sw, C_DEEP, LV_PART_INDICATOR | LV_STATE_CHECKED);
+  row(s, 12, 66, 296, "Wi-Fi", S.wifi, C_OK, UI_ACT_WIFI);
+  row(s, 12, 100, 296, TX("Dispenser mode", "Mode dispenser"), S.autonomous ? TX("Auto", "Otomatis") : TX("Manual", "Manual"), C_BLUE, UI_ACT_MODE);
   row(s, 12, 134, 296, TX("Calibrate plunger & holder", "Kalibrasi pelatuk & wadah"), ">", C_BLUE, UI_ACT_CALIBRATE);
   row(s, 12, 168, 296, TX("Re-enroll face", "Daftar ulang wajah"), ">", C_BLUE, UI_ACT_ENROLL_FACE);
-  row(s, 12, 202, 296, TX("Device ID", "ID alat"), S.device_id, C_MUT, (ui_action_t)-1);
+  row(s, 12, 202, 296, TX("Device ID", "ID alat"), S.device_id, C_MUT, UI_ACT_DEVICE_ID);
 }
 
 // ------------------------------------------------------------------ API
@@ -494,6 +560,47 @@ static void clear_refs(void) {
   l_disp = bar_disp = l_done1 = l_done2 = NULL;
   memset(cells, 0, sizeof cells);
 }
+
+// Peta layar 2D. Geser kiri = layar di kanan, geser kanan = layar di kiri,
+// geser atas = layar di bawah, geser bawah = layar di atas (seperti menggeser isi layar).
+//        k0      k1      k2        k3        k4
+//  b0 :  HOME    REFILL  SETTINGS
+//  b1 :  ALARM   FACE    PPG       DISPENSE  DONE      <- alur minum obat
+//  b2 :  MISSED
+#define MAP_R 3
+#define MAP_C 5
+static const int8_t MAP[MAP_R][MAP_C] = {
+  {UI_HOME,   UI_REFILL, UI_SETTINGS, -1,          -1},
+  {UI_ALARM,  UI_FACE,   UI_PPG,      UI_DISPENSE, UI_DONE},
+  {UI_MISSED, -1,        -1,          -1,          -1}};
+
+volatile bool ui_swiped = false;
+static void swipe_do(void *p) {
+  ui_swipe_t dir = (ui_swipe_t)(intptr_t)p;
+  if (cur == UI_BOOT) return;
+  int r = -1, c = -1;
+  for (int i = 0; i < MAP_R; i++)
+    for (int j = 0; j < MAP_C; j++)
+      if (MAP[i][j] == (int)cur) { r = i; c = j; }
+  if (r < 0) return;
+  int nr = r, nc = c;
+  if (dir == UI_SWIPE_LEFT) nc = c + 1;
+  else if (dir == UI_SWIPE_RIGHT) nc = c - 1;
+  else {                                   // vertikal: ke baris lain, kolom terdekat yang berisi layar
+    nr = r + (dir == UI_SWIPE_UP ? 1 : -1);
+    if (nr < 0 || nr >= MAP_R) return;
+    int best = -1;
+    for (int j = 0; j < MAP_C; j++)
+      if (MAP[nr][j] >= 0 && (best < 0 || abs(j - c) < abs(best - c))) best = j;
+    nc = best;
+  }
+  if (nc < 0 || nc >= MAP_C || MAP[nr][nc] < 0) return;   // tepi peta: tidak ada layar
+  ui_screen_t t = (ui_screen_t)MAP[nr][nc];
+  if (t == UI_FACE) S.face_progress = 0;
+  if (t == UI_ALARM) S.alarm_left_s = 3552;
+  ui_show(t);
+}
+void ui_swipe(ui_swipe_t dir) { lv_async_call(swipe_do, (void *)(intptr_t)dir); }   // aman dipanggil dari callback sentuh
 
 void ui_show(ui_screen_t s) {
   styles();
@@ -518,6 +625,38 @@ void ui_show(ui_screen_t s) {
   ui_refresh();
 }
 
+static lv_obj_t *toast_o = NULL;
+static lv_timer_t *toast_t = NULL;
+static void toast_end(lv_timer_t *) {
+  if (toast_o) { lv_obj_del(toast_o); toast_o = NULL; }
+  toast_t = NULL;                      // timer dihapus otomatis (repeat 1x)
+}
+void ui_toast(const char *msg) {
+  if (toast_t) { lv_timer_del(toast_t); toast_t = NULL; }
+  if (toast_o) { lv_obj_del(toast_o); toast_o = NULL; }
+  lv_obj_t *t = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(t);
+  lv_obj_clear_flag(t, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_style_bg_color(t, lv_color_hex(0x0B1736), 0);
+  lv_obj_set_style_bg_opa(t, LV_OPA_90, 0);
+  lv_obj_set_style_border_color(t, lv_color_hex(0x5B8CFF), 0);
+  lv_obj_set_style_border_width(t, 1, 0);
+  lv_obj_set_style_radius(t, 14, 0);
+  lv_obj_set_style_pad_hor(t, 14, 0);
+  lv_obj_set_style_pad_ver(t, 7, 0);
+  lv_obj_set_size(t, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_t *l = lv_label_create(t);
+  lv_label_set_text(l, msg);
+  lv_obj_set_style_text_font(l, &pj_700_13, 0);
+  lv_obj_set_style_text_color(l, lv_color_white(), 0);
+  lv_obj_set_style_max_width(l, 270, 0);
+  lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+  lv_obj_align(t, LV_ALIGN_BOTTOM_MID, 0, -8);
+  toast_o = t;
+  toast_t = lv_timer_create(toast_end, 2000, NULL);
+  lv_timer_set_repeat_count(toast_t, 1);
+}
+
 ui_screen_t ui_current(void) { return cur; }
 ui_state_t *ui_state(void) { return &S; }
 void ui_set_action_cb(void (*cb)(ui_action_t)) { act_cb = cb; }
@@ -529,7 +668,7 @@ static void set(lv_obj_t *l, const char *fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(b, sizeof b, fmt, ap);
   va_end(ap);
-  lv_label_set_text(l, b);
+  if (strcmp(lv_label_get_text(l), b)) lv_label_set_text(l, b);   // teks sama: jangan gambar ulang
 }
 
 void ui_refresh(void) {
@@ -559,7 +698,7 @@ void ui_refresh(void) {
   for (int i = 0; i < 28; i++) {
     if (!cells[i]) continue;
     bool empty = S.taken_mask & (1UL << i);
-    bool now = (i / 4 + 1 == S.blister_row) && !empty && ((i % 4) == ((S.disp_i - 1) % 4));
+    bool now = S.cur_cell >= 0 ? (i == S.cur_cell) : ((i / 4 + 1 == S.blister_row) && !empty && ((i % 4) == ((S.disp_i - 1) % 4)));
     lv_obj_set_style_bg_color(cells[i], empty ? lv_color_hex(0x30487E) : (now ? C_OK : C_RED), 0);
     lv_obj_set_style_shadow_width(cells[i], now ? 10 : 0, 0);
     lv_obj_set_style_shadow_color(cells[i], C_OK, 0);
@@ -574,6 +713,7 @@ void ui_ppg_push(int16_t v) {
 
 void ui_init(void) {
   memset(&S, 0, sizeof S);
+  S.cur_cell = -1;
   strcpy(S.clock, "06:52");
   strcpy(S.next_dose, "07:00");
   strcpy(S.done_time, "07:04");

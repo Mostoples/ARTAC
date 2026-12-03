@@ -23,9 +23,9 @@
 .brand .mark {
   width: 40px; height: 40px; border-radius: 12px; flex: none;
   display: grid; place-items: center;
-  background: linear-gradient(135deg, var(--cy-300), var(--cy-600));
-  color: #04222b; box-shadow: var(--sh-out-sm);
+  background: #fff; box-shadow: var(--sh-out-sm);
 }
+.brand .mark img { width: 30px; height: 30px; object-fit: contain; display: block; }
 .brand .txt { font-size: 1.1rem; }
 .brand .txt em { font-style: normal; color: var(--accent-ink); }
 
@@ -122,9 +122,9 @@
   width: 34px; height: 34px; border-radius: 50%; flex: none;
   display: grid; place-items: center;
   font-family: var(--ff-num); font-weight: 800; font-size: .9rem;
-  background: linear-gradient(135deg, var(--cy-300), var(--cy-600));
-  color: #04222b; box-shadow: var(--sh-out-sm);
+  background: #fff; box-shadow: var(--sh-out-sm);
 }
+.brand .mark img { width: 30px; height: 30px; object-fit: contain; display: block; }
 
 .limit-item { display: flex; gap: var(--sp-3); align-items: flex-start; }
 .limit-item .tile-icon { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }

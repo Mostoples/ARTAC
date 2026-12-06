@@ -59,7 +59,7 @@ static void begin_ota(void) {
   web.on("/status", []() { char b[256]; link_diag(b, sizeof b); web.send(200, "application/json", b); });
   web.on("/uji", []() {
     bool ok = disp_uji(web.arg("kolom").toInt(), web.arg("sudut").toFloat());   // argumen kosong -> 0
-    web.send(ok ? 200 : 409, "text/plain", ok ? "servo horizontal bergerak\n" : "alat sedang bekerja\n");
+    web.send(ok ? 200 : 409, "text/plain", ok ? "servo horizontal bergerak\n" : "ditolak: alat sedang bekerja, atau kolom bukan 2-4\n");
   });
   web.begin();
 }

@@ -12,9 +12,11 @@ static inline bool jam_lokal(struct tm *t) {
   return t->tm_year > 116;
 }
 
-#define TOTAL_OBAT 28
-#define KOLOM      4
+// Hanya 3 kolom blister yang terjangkau kereta: kolom fisik 2, 3, 4 (kolom 1 tidak dipakai).
+#define KOLOM      3
 #define BARIS      7
+#define TOTAL_OBAT (KOLOM * BARIS)   // 21 kantong
+#define KOLOM_FISIK_TOTAL 4            // kolom blister sebenarnya (untuk gambar di layar)
 
 enum { DS_SIAP = 0, DS_KELUAR = 1, DS_TUNGGU = 2, DS_HABIS = 3 };
 
@@ -23,13 +25,16 @@ typedef struct {
   int  used, taken;      // kantong terpakai & yang terverifikasi diminum
   int  state;            // DS_*
   char next[8];          // jadwal berikutnya "HH:MM"
+  bool jadwal;           // sekarang di jendela jadwal & dosisnya belum keluar
+  int  sisa_s;           // detik tersisa di jendela jadwal
 } disp_status_t;
 
 void disp_init(void);                      // panggil paling awal di setup()
 void disp_tick(void);                      // panggil di loop(), tidak memblokir lama
 void disp_cmd(const char *cmd);            // "MODE,A" | "MODE,M" | "DISP" | "TAKE" | "RESET" | "EJECT"
 void disp_status(disp_status_t *out);
-bool disp_uji(int kolom, float sudut);     // uji servo horizontal: sudut 60..120, atau kolom 1..4, atau 0 0 = sapu semua
+bool disp_uji(int kolom, float sudut);     // uji servo horizontal: sudut 60..120, atau kolom fisik 2..4, atau 0 0 = sapu semua
+int  disp_kolom_fisik(int kantong);        // kolom blister fisik 1..4 untuk kantong 0..TOTAL_OBAT-1
 
 // disediakan link.cpp
 void link_bip(uint8_t jumlah);             // bunyikan buzzer di ESP32-CAM

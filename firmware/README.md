@@ -78,6 +78,12 @@ curl https://bhiooolzolqbddozzbqx.supabase.co/functions/v1/verify-dose
 
 `GEMINI_API_KEY` boleh berisi beberapa kunci dipisah koma; bila satu ditolak atau kena batas, dipakai kunci berikutnya. Model: `gemini-3.5-flash-lite` (ubah di `verify-dose/index.ts`, lalu ulangi langkah 3). Di paket gratis Gemini, foto dapat dipakai Google untuk meningkatkan produknya; untuk pasien sungguhan gunakan paket berbayar.
 
+**7. Foto verifikasi di web.** Web (`public/js/verify.js`, halaman *Alat Terhubung*) membaca `dose_events` dan foto lewat Edge Function `dose-history`. Fungsi ini menerima token login Firebase pengguna web, lalu membaca dokumen pasien di Firestore dengan token itu, jadi hanya dokter, PMO, atau pasien yang bersangkutan yang bisa melihat fotonya. Foto dikirim sebagai tautan sementara (1 jam); bucket tetap private.
+```sh
+npx supabase functions deploy dose-history --project-ref bhiooolzolqbddozzbqx --no-verify-jwt --use-api
+```
+Kamera dipilih dari field pasien `camId`, atau dari secret `CAM_MAP` (JSON `{"<ID alat ARTA-C>":"<DEVICE_ID kamera>"}`, bawaan `{"TBC-2026-089":"arta-cam-01"}`). Batas alarm buzzer ESP32-CAM (`SUHU_MIN`, `LEMBAP_MIN` di `EspCam/config.h`) sama dengan `TEMP_LIMITS.min` dan `HUMID_LIMITS.min` di `public/js/logic.js`; ubah keduanya bersamaan.
+
 ## Board dan library
 
 | Sketch | Board (FQBN) | Library |

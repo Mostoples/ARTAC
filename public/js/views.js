@@ -9,11 +9,14 @@ import {
   fmtTime, fmtDate, fmtDateTime, relTime, initials,
 } from "./ui.js";
 import {
-  STATUS_META, VOT_META, ESCALATION, TEMP_LIMITS,
+  STATUS_META, VOT_META, ESCALATION, TEMP_LIMITS, HUMID_LIMITS,
   adherenceOf, streakDays, last7Days, avgDelayMinutes,
   stockForecast, therapyProgress, deviceIssues, cohortStats,
   nextDoseAt, countdown, repeatRisk,
 } from "./logic.js";
+import {
+  DISP_STATE, STRESS_LABEL, LONELY_CUTOFF, UCLA3_ITEMS, UCLA3_ANS, isFresh,
+} from "./live.js";
 
 const statusBadge = (s) => {
   const m = STATUS_META[s] || STATUS_META.pending;
@@ -720,5 +723,148 @@ export function profileView(s) {
       <p class="small soft">Pilih antara gaya neumorphism yang lembut atau glassmorphism yang transparan.</p>
       <div id="profileTheme"></div>
     </section>
+  </div>`;
+}
+
+/* ============================================================
+   ALAT TERHUBUNG (live hardware via Realtime Database)
+   ============================================================ */
+const onlineBadge = (on, seen, hasData) => on
+  ? '<span class="badge ok"><span class="dot ok live"></span>Online</span>'
+  : seen ? `<span class="badge warn"><span class="dot warn"></span>Terakhir ${relTime(seen)}</span>`
+  : `<span class="badge mute"><span class="dot"></span>${hasData ? "Menunggu pembaruan" : "Belum ada data"}</span>`;
+const val = (v, unit = "", dig = 0) => (v == null || v < 0 || !Number.isFinite(Number(v))) ? "--" : `${Number(v).toFixed(dig)}${unit}`;
+const lonelyLevel = (sc) => sc >= LONELY_CUTOFF ? { t: "Kesepian", cls: "warn" } : { t: "Tidak kesepian", cls: "ok" };
+
+/* Verifikasi minum obat dari ESP32-CAM (Supabase: verify-dose -> dose_events + foto) */
+function verifyCard(v) {
+  const head = (badge) => `<div class="card-head"><h3>${icon("video")} Verifikasi minum obat (kamera + AI)</h3>
+    <div class="row" style="gap:8px">${badge}<button class="btn btn-sm btn-ghost" data-act="verify-refresh" ${v?.loading ? "disabled" : ""}>${v?.loading ? "Memuat…" : "Muat ulang"}</button></div></div>`;
+  if (!v || (v.loading && !v.at && !v.error)) return `<section class="card">${head('<span class="badge mute">Supabase</span>')}${emptyState("Menghubungkan ke Supabase…", "video")}</section>`;
+  if (v.demo) return `<section class="card">${head('<span class="badge mute">Mode demo</span>')}${emptyState("Foto verifikasi dibaca dari Supabase dan hanya tersedia saat masuk dengan akun asli, bukan mode demo.", "video")}</section>`;
+  const ev = v.events || [];
+  const today = new Date().toDateString();
+  const nToday = ev.filter((x) => new Date(x.at).toDateString() === today).length;
+  const badge = v.error && !v.at ? '<span class="badge dang">Gagal</span>'
+    : `<span class="badge ok"><span class="dot ok"></span>${nToday}x hari ini</span>`;
+  return `<section class="card">${head(badge)}
+    ${v.error ? `<div class="small mb-2" style="color:var(--dang)">Gagal membaca Supabase: ${esc(v.error)}</div>` : ""}
+    ${v.at && !v.cam ? emptyState("Pasien ini belum ditautkan ke kamera. Isi ID alat ARTA-C pada data pasien.", "video") : ""}
+    ${v.cam && !ev.length ? emptyState(`Belum ada foto minum obat dari kamera ${esc(v.cam)}. Foto disimpan hanya bila wajah terlihat dan pasien sedang minum obat.`, "video") : ""}
+    ${ev.length ? `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px">
+      ${ev.map((x) => `<button class="card tight" data-act="verify-photo" data-id="${esc(String(x.id))}" style="padding:6px;cursor:${x.url ? "zoom-in" : "default"};text-align:left">
+        ${x.url ? `<img src="${esc(x.url)}" alt="Foto minum obat ${esc(fmtDateTime(x.at))}" loading="lazy" style="width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:8px;display:block">`
+          : '<div class="small soft" style="aspect-ratio:4/3;display:grid;place-items:center">Foto tidak tersedia</div>'}
+        <div class="tiny num mt-2">${esc(fmtDateTime(x.at))}</div></button>`).join("")}
+    </div>` : ""}
+    <p class="tiny muted mt-4 mb-0">${v.cam ? `Kamera <b class="num">${esc(v.cam)}</b> · ` : ""}foto disimpan privat di Supabase; tautan berlaku 1 jam${v.at ? ` · dimuat ${relTime(v.at)}` : ""}.</p>
+  </section>`;
+}
+
+export function liveView(s) {
+  const { patient, live, profile } = s;
+  if (!patient) return noPatient(profile);
+  const id = s.artaId;
+  if (!id) return `<div class="view card">${emptyState("Pasien ini belum ditautkan ke alat ARTA-C. Isi kolom \"ID alat ARTA-C\" pada data pasien.", "wifi")}</div>`;
+  if (!live) return `<div class="view card">${emptyState(`Menghubungkan ke alat ${esc(id)}…`, "wifi")}</div>`;
+
+  const d = live.dispenser || {}, r = live.room || {}, w = live.watch || {};
+  const dOn = isFresh(live, "dispenser"), rOn = isFresh(live, "room"), wOn = isFresh(live, "watch");
+  const left = Number.isFinite(d.total) ? Math.max(0, d.total - (d.used || 0)) : null;
+  const pct = left != null && d.total ? Math.round(left / d.total * 100) : 0;
+  const stress = Number(w.stress);
+  const lon = live.lonely || [];
+  const last = lon[0];
+  const lonScore = last?.score ?? (w.lonely > 0 ? w.lonely : null);
+  const lonAt = last ? last.ts * 1000 : (w.lonely_ts ? w.lonely_ts * 1000 : null);
+  const daysSince = lonAt ? Math.floor((Date.now() - lonAt) / 864e5) : null;
+  const trend = lon.slice(0, 12).reverse().map((x) => x.score);
+  const roomLow = live.room && ((Number.isFinite(r.suhu) && r.suhu < TEMP_LIMITS.min) || (Number.isFinite(r.lembap) && r.lembap >= 0 && r.lembap < HUMID_LIMITS.min));
+
+  return `
+  <div class="view stack">
+    ${live.error ? `<div class="card tight" style="border-left:4px solid var(--dang)"><b>Gagal membaca data alat</b><div class="small soft">${esc(live.error)}</div></div>` : ""}
+    <div class="row between wrapx">
+      <span class="small soft">ID alat <b class="num">${esc(id)}</b> · data langsung dari Layar, ESP32-CAM, dan Smartwatch</span>
+    </div>
+
+    <div class="grid g-2">
+      <section class="card">
+        <div class="card-head"><h3>${icon("box")} Layar dispenser</h3>${onlineBadge(dOn, live.seen.dispenser, !!live.dispenser)}</div>
+        ${live.dispenser ? `
+        <div class="sim-grid">
+          ${simCell("Status", DISP_STATE[d.state] ?? "-", d.msg || "", d.state === 3)}
+          ${simCell("Mode", d.mode === "M" ? "Manual" : "Otomatis", d.mode === "M" ? "obat keluar saat tombol ditekan" : "obat keluar sesuai jadwal")}
+          ${simCell("Jadwal berikutnya", d.next || "--:--", `jam layar ${d.hhmm || "--:--"}`)}
+          ${simCell("Diminum hari ini", `${d.taken ?? 0}x`, "terdeteksi kamera")}
+        </div>
+        <div class="row between mt-4 mb-2"><span class="small soft">Sisa obat</span><span class="small num">${left ?? "-"} / ${d.total ?? "-"} dosis</span></div>
+        <div class="bar ${pct <= 15 ? "dang" : pct <= 30 ? "warn" : ""}"><i style="width:${pct}%"></i></div>`
+        : emptyState("Layar belum pernah mengirim data.", "box")}
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h3>${icon("thermo")} Ruang penyimpanan (ESP32-CAM)</h3>${onlineBadge(rOn, live.seen.room, !!live.room)}</div>
+        ${live.room ? `
+        <div class="sim-grid">
+          ${simCell("Suhu ruang", val(r.suhu, "°C", 1), `ambang ${TEMP_LIMITS.min}–${TEMP_LIMITS.max}°C`, r.suhu > TEMP_LIMITS.max || r.suhu < TEMP_LIMITS.min)}
+          ${simCell("Kelembapan", val(r.lembap, "%"), r.lembap > HUMID_LIMITS.max ? "terlalu lembap untuk obat" : r.lembap >= 0 && r.lembap < HUMID_LIMITS.min ? "terlalu kering" : `ambang ${HUMID_LIMITS.min}–${HUMID_LIMITS.max}%`, r.lembap > HUMID_LIMITS.max || (r.lembap >= 0 && r.lembap < HUMID_LIMITS.min))}
+        </div>
+        ${roomLow ? `<p class="small mt-4 mb-0" style="color:var(--dang)"><b>Buzzer alarm ESP32-CAM menyala:</b> ${r.suhu < TEMP_LIMITS.min ? `suhu di bawah ${TEMP_LIMITS.min}°C` : ""}${r.suhu < TEMP_LIMITS.min && r.lembap < HUMID_LIMITS.min ? " dan " : ""}${r.lembap >= 0 && r.lembap < HUMID_LIMITS.min ? `kelembapan di bawah ${HUMID_LIMITS.min}%` : ""}.</p>` : ""}` : emptyState("ESP32-CAM belum mengirim data ruang.", "thermo")}
+      </section>
+    </div>
+
+    ${verifyCard(s.verify)}
+
+    <section class="card">
+      <div class="card-head"><h3>${icon("watch")} Smartwatch pasien</h3>${onlineBadge(wOn, live.seen.watch, !!live.watch)}</div>
+      ${live.watch ? `
+      <div class="sim-grid">
+        ${simCell("Detak jantung", val(w.hr, " bpm"), "normal 50–100 bpm", w.hr > 0 && (w.hr < 50 || w.hr > 100))}
+        ${simCell("Oksigen darah", val(w.spo2, "%"), "normal ≥ 94%", w.spo2 > 0 && w.spo2 < 94)}
+        ${simCell("Suhu kulit", val(w.temp, "°C", 1), "demam ≥ 37,5°C", w.temp >= 37.5)}
+        ${simCell("Langkah hari ini", val(w.steps), "aktivitas harian")}
+        ${simCell("Baterai jam", val(w.bat, "%"), w.bat >= 0 && w.bat <= 20 ? "segera dicas" : "daya cukup", w.bat >= 0 && w.bat <= 20)}
+      </div>` : emptyState("Smartwatch belum mengirim data.", "watch")}
+    </section>
+
+    <div class="grid g-2">
+      <section class="card">
+        <div class="card-head"><h3>${icon("heart")} Stres (EDA / GSR)</h3>
+          ${stress >= 0 ? `<span class="badge ${stress === 0 ? "ok" : stress === 1 ? "warn" : "dang"}">${STRESS_LABEL[stress]}</span>` : '<span class="badge mute">Belum ada</span>'}</div>
+        <div class="sim-grid">
+          ${simCell("Tingkat stres", stress >= 0 ? STRESS_LABEL[stress] : "--", "dari respons kulit per menit", stress === 2)}
+          ${simCell("Konduktansi kulit", val(w.eda, " µS", 1), "aktivitas elektrodermal")}
+        </div>
+        <p class="tiny muted mt-4 mb-0">Indikasi dari sensor GSR di jam, belum dikalibrasi klinis. Gunakan sebagai bahan percakapan, bukan diagnosis.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h3>${icon("mind")} Rasa kesepian (UCLA-3)</h3>
+          ${lonScore ? `<span class="badge ${lonelyLevel(lonScore).cls}">${lonelyLevel(lonScore).t}</span>` : '<span class="badge mute">Belum diisi</span>'}</div>
+        ${lonScore ? `
+        <div class="row between wrapx">
+          <div><span class="num" style="font-size:2.2rem;font-weight:800">${lonScore}</span><span class="soft"> / 9</span>
+            <div class="tiny muted">diisi ${fmtDateTime(lonAt)}${daysSince != null && daysSince > 8 ? ` · <b style="color:var(--warn)">sudah ${daysSince} hari</b>` : ""}</div></div>
+          ${trend.length > 1 ? `<div style="width:160px">${spark(trend, 160, 48)}</div>` : ""}
+        </div>
+        ${last ? `<ul class="lst mt-4">${UCLA3_ITEMS.map((q, i) => `
+          <li><div class="grow small">${esc(q)}</div><span class="badge ${last["q" + (i + 1)] === 3 ? "warn" : "mute"}">${esc(UCLA3_ANS[last["q" + (i + 1)]] || "-")}</span></li>`).join("")}</ul>` : ""}
+        ` : emptyState("Pasien belum mengisi kuesioner di smartwatch. Kuesioner muncul otomatis tiap 7 hari.", "mind")}
+        <p class="tiny muted mt-4 mb-0">Skor 3–9, ≥ ${LONELY_CUTOFF} = kesepian (Hughes dkk. 2004).</p>
+      </section>
+    </div>
+
+    ${lon.length ? `
+    <section class="card">
+      <div class="card-head"><h3>${icon("clock")} Riwayat kuesioner kesepian</h3><span class="badge mute">${lon.length} pengisian</span></div>
+      <div class="table-scroll"><table class="tbl">
+        <thead><tr><th>Waktu</th><th>Skor</th><th>Kurang teman</th><th>Tersisih</th><th>Terasing</th><th>Hasil</th></tr></thead>
+        <tbody>${lon.map((x) => `<tr>
+          <td class="num">${fmtDateTime(x.ts * 1000)}</td><td class="num"><b>${x.score}</b>/9</td>
+          <td>${esc(UCLA3_ANS[x.q1] || "-")}</td><td>${esc(UCLA3_ANS[x.q2] || "-")}</td><td>${esc(UCLA3_ANS[x.q3] || "-")}</td>
+          <td><span class="badge ${lonelyLevel(x.score).cls}">${lonelyLevel(x.score).t}</span></td></tr>`).join("")}</tbody>
+      </table></div>
+    </section>` : ""}
   </div>`;
 }

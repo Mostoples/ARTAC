@@ -17,6 +17,8 @@ import {
 import {
   createSimulator, escalationFor, deviceIssues, adherenceOf,
 } from "./logic.js";
+import { watchLive, mergeLive, DEFAULT_ARTA_ID } from "./live.js";
+import { fetchDoseEvents, VERIFY_REFRESH_MS } from "./verify.js";
 
 /* ---------------- state ---------------- */
 const state = {
@@ -25,6 +27,9 @@ const state = {
   activeId: null,
   patient: null,
   device: null,
+  live: null,     // live hardware data from Realtime Database (live.js)
+  artaId: null,   // RTDB device id of the selected patient
+  verify: null,   // { loading, cam, events, error, at } dose verifications from Supabase (verify.js)
   schedules: [],
   logs: [],
   alerts: [],
@@ -42,6 +47,9 @@ const state = {
    evaluating; `let` bindings declared later would still be in their
    temporal dead zone at that point. */
 let subs = [];          // per-patient subscriptions
+let liveOff = null;     // live hardware subscription of the selected patient
+let deviceOff = null;   // Firestore device subscription of the selected patient
+let verifySeq = 0;      // Supabase verification request counter: the newest request wins
 let globalSubs = [];    // cohort-wide subscriptions
 let paintedView = null; // last fully-choreographed view, so live data repaints stay calm
 let raf = null;         // pending render frame
@@ -58,6 +66,7 @@ const NAV = {
   pasien:     { label: "Pasien",      icon: "users",     render: V.cohort,   roles: ["dokter", "pmo"] },
   jadwal:     { label: "Jadwal & Ceklist", icon: "pill", render: V.schedule, roles: ["dokter", "pmo", "pasien"] },
   perangkat:  { label: "Kotak Obat",  icon: "box",       render: V.deviceView, roles: ["dokter", "pmo", "pasien"] },
+  alat:       { label: "Alat Terhubung", icon: "wifi",   render: V.liveView, roles: ["dokter", "pmo", "pasien"] },
   peringatan: { label: "Peringatan",  icon: "bell",      render: V.alertsView, roles: ["dokter", "pmo", "pasien"] },
   vot:        { label: "Video (VOT)", icon: "video",     render: V.votView,  roles: ["dokter", "pmo", "pasien"] },
   keluhan:    { label: "Keluhan",     icon: "doc",       render: V.complaintsView, roles: ["dokter", "pmo", "pasien"] },
@@ -237,6 +246,7 @@ be.onAuth((profile) => {
   if (!profile) {
     subs = stopAll(subs);
     globalSubs = stopAll(globalSubs);
+    liveOff?.(); liveOff = null; deviceOff?.(); deviceOff = null; state.live = null;
     sim?.stop();
     $("#shell").classList.add("hidden");
     $("#authView").classList.remove("hidden");
@@ -323,18 +333,30 @@ function refreshBadges() {
 function selectPatient(pid) {
   state.activeId = pid;
   subs = stopAll(subs);
-  state.patient = null; state.device = null;
+  liveOff?.(); liveOff = null; deviceOff?.(); deviceOff = null;
+  state.patient = null; state.device = null; state.live = null; state.artaId = null; state.verify = null;
   state.schedules = []; state.logs = []; state.alerts = [];
   state.complaints = []; state.messages = []; state.vots = [];
 
   if (!pid) { render(); return; }
+  if (state.view === "alat") loadVerify();
   const pick = $("#patientPick");
   if (pick) pick.value = pid;
 
+  let devFor = null;
   subs.push(be.watchPatient(pid, (p) => {
     state.patient = p;
-    if (p?.deviceId) {
-      subs.push(be.watchDevice(p.deviceId, (d) => { state.device = d; render(); }));
+    // (re)subscribe only when the linked device changes, not on every patient update
+    if ((p?.deviceId || null) !== devFor) {
+      devFor = p?.deviceId || null;
+      deviceOff?.(); deviceOff = null; state.device = null;
+      if (devFor) deviceOff = be.watchDevice(devFor, (d) => { state.device = d; render(); });
+    }
+    const aid = artaIdOf(p);
+    if (aid !== state.artaId) {
+      state.artaId = aid;
+      liveOff?.(); liveOff = null; state.live = null;
+      if (aid) liveOff = watchLive(aid, (l) => { state.live = l; render(); });
     }
     render();
   }));
@@ -346,11 +368,48 @@ function selectPatient(pid) {
   subs.push(be.watchVot(pid, (r) => { state.vots = r; render(); }));
 }
 
+/** Loads the camera's dose verifications from Supabase for the selected patient. */
+async function loadVerify() {
+  const pid = state.activeId;
+  if (!pid) return;
+  if (be.isDemo) { state.verify = { demo: true, events: [] }; render(); return; }
+  const seq = ++verifySeq;
+  state.verify = { ...(state.verify || { events: [] }), loading: true };
+  render();
+  let next;
+  try {
+    const r = await fetchDoseEvents(pid);
+    next = { cam: r.cam, events: r.events || [], at: Date.now() };
+  } catch (e) {
+    next = { ...(state.verify || {}), loading: false, error: e.message || String(e) };
+  }
+  if (seq !== verifySeq || state.activeId !== pid) return;
+  state.verify = next;
+  render();
+}
+
+// refresh the verification list while the "Alat Terhubung" page is open
+setInterval(() => {
+  if (state.view === "alat" && state.activeId && !document.hidden) loadVerify();
+}, VERIFY_REFRESH_MS);
+
+/** RTDB device id for a patient: its own field, else the demo patient's default unit. */
+function artaIdOf(p) {
+  if (!p) return null;
+  if (p.artaId) return String(p.artaId).trim();
+  return be.isDemo && p.deviceId === "dev-ARTAC-0071" ? DEFAULT_ARTA_ID : null;
+}
+
+// online/offline badges depend on the clock, so repaint while live data is shown
+setInterval(() => { if (state.live && !document.hidden) render(); }, 15000);
+
 /* ---------------- routing ---------------- */
 function route() {
+  if (!state.profile) return;   // hash changed before sign-in finished
   const key = location.hash.replace("#", "") || "ringkasan";
   const nav = NAV[key];
   state.view = nav && nav.roles.includes(state.profile.role) ? key : "ringkasan";
+  if (state.view === "alat" && !state.verify) loadVerify();
   render();
 }
 window.addEventListener("hashchange", route);
@@ -366,7 +425,7 @@ function render() {
     $$("#sideNav a").forEach((a) => a.classList.toggle("active", a.dataset.nav === state.view));
 
     const host = $("#content");
-    host.innerHTML = nav.render(state);
+    host.innerHTML = nav.render({ ...state, device: mergeLive(state.device, state.live) });
 
     // Live subscriptions repaint often. Full entrance choreography runs
     // only when the user actually navigates, so incoming telemetry does
@@ -434,6 +493,16 @@ async function handleAction(act, id, btn) {
   const p = state.patient;
   try {
     switch (act) {
+      case "verify-refresh": return loadVerify();
+      case "verify-photo": {
+        const ev = state.verify?.events?.find((x) => String(x.id) === id);
+        if (!ev?.url) return;
+        return modal({
+          title: `Foto verifikasi · ${new Date(ev.at).toLocaleString("id-ID")}`,
+          wide: true,
+          body: `<img src="${esc(ev.url)}" alt="Foto verifikasi minum obat" style="width:100%;border-radius:12px;display:block">`,
+        });
+      }
       case "add-patient": return patientDialog();
       case "edit-patient": return patientDialog(state.patients.find((x) => x.id === id));
       case "open-patient": selectPatient(id); location.hash = "ringkasan"; return;
@@ -563,6 +632,9 @@ function patientDialog(existing) {
           </select></div>
         <div class="field"><label for="fStart">Mulai pengobatan</label>
           <input class="input" id="fStart" type="date" value="${dateInput(d.startDate)}"></div>
+        <div class="field" style="grid-column:1/-1"><label for="fArta">ID alat ARTA-C</label>
+          <input class="input num" id="fArta" value="${esc(d.artaId || "")}" placeholder="${DEFAULT_ARTA_ID}" pattern="[A-Za-z0-9_-]{3,40}">
+          <span class="hint">Sama dengan ARTA_PATIENT_ID di arta_config.h pada Layar, ESP32-CAM, dan Smartwatch.</span></div>
         <div class="field" style="grid-column:1/-1"><label for="fPmo">Pengawas minum obat</label>
           <input class="input" id="fPmo" value="${esc((d.pmoNames || []).join(", "))}" placeholder="Nama pengawas, mis. keluarga atau kader">
           <span class="hint">Untuk penautan akun pengawas, gunakan email akun mereka pada kolom di bawah.</span></div>
@@ -591,6 +663,7 @@ function patientDialog(existing) {
           regimen: root.querySelector("#fRegimen").value,
           phase: root.querySelector("#fPhase").value,
           startDate: new Date(root.querySelector("#fStart").value || Date.now()).getTime(),
+          artaId: root.querySelector("#fArta").value.trim() || null,
           pmoNames,
         };
 
@@ -946,7 +1019,8 @@ function stopCamera() {
 function startSimulator() {
   sim?.stop();
   sim = createSimulator({
-    getDevices: () => (state.device ? [state.device] : []),
+    // real hardware supplies the telemetry when the patient is linked to a unit
+    getDevices: () => (state.device && !state.live?.dispenser && !state.live?.room ? [state.device] : []),
     onTick: (d, patch) => { be.updateDevice(d.id, patch).catch(() => {}); },
     intervalMs: 15000,
   });

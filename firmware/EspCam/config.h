@@ -29,6 +29,16 @@
 #define PIN_BUZZER        2          // buzzer AKTIF
 #define PPG_AMBANG_JARI   50000      // nilai IR di atas ini = jari menempel
 
+// ---- Alarm lingkungan (DHT22) ----
+// Buzzer berbunyi bila suhu ATAU lembap di bawah batas normal. Alarm baru padam setelah nilai
+// naik melewati batas + histeresis, agar tidak berkedip saat nilai berada tepat di batas.
+#define SUHU_MIN          15.0       // degC
+#define LEMBAP_MIN        30.0       // %RH
+#define SUHU_HIST         1.0        // degC
+#define LEMBAP_HIST       3.0        // %RH
+#define ALARM_BIP         3          // jumlah bip per peringatan
+#define ALARM_ULANG_MS    30000      // jeda antar peringatan selama kondisi belum normal
+
 // ---- Mode WATCH (deteksi wajah + minum via cloud) ----
 // Layar meminta WATCH lewat ESP-NOW saat obat keluar. CAM memantau dan mengirim frame tiap CHECK_INTERVAL_MS
 // ke Edge Function; foto disimpan HANYA bila wajah terlihat DAN sedang minum.

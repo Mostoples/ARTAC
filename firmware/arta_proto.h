@@ -27,6 +27,7 @@ struct __attribute__((packed)) ArtaKontrol {
   uint8_t  bipJumlah;
   uint32_t watchId;      // != 0 : verifikasi minum obat sesi ini ; 0 : tidak ada / batal
   uint8_t  kantong;
+  uint8_t  ppgAktif;     // 1 = halaman Kesehatan terbuka: nyalakan MAX30102 ; 0 = matikan (LED padam)
 };
 
 struct __attribute__((packed)) ArtaSensor {

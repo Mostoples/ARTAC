@@ -8,14 +8,23 @@ Sepuluh layar bergaya "glass depth" (token AQUENT), dengan ikon 3D dari Blender:
 | Beranda (`UI_HOME`) | Cincin dosis berikut, hari pengobatan, sisa blister, kepatuhan minggu ini, suhu, kelembapan, baterai |
 | Alarm (`UI_ALARM`) | Hitung mundur 60 menit, tombol "I'm ready" / tunda |
 | Verifikasi wajah (`UI_FACE`) | Bingkai kamera + garis pindai, progres pencocokan |
-| Cek PPG (`UI_PPG`) | Detak jantung + grafik gelombang langsung, SpO₂, estimasi tekanan darah dan gula darah (bertanda *) |
-| Dispensing (`UI_DISPENSE`) | Peta blister 4×7 (kosong / sedang / penuh), progres kaplet |
+| Cek PPG (`UI_PPG`) | Detak jantung + grafik gelombang langsung, SpO₂, tensi dan gula darah isian dari alat ukur |
+| Dispensing (`UI_DISPENSE`) | Peta blister 4×7 (kosong / sedang / penuh; kolom 1 redup karena tidak terjangkau, 21 kantong dipakai, urutan kolom 2, 3, 4 tiap baris), progres kaplet |
 | Selesai (`UI_DONE`) | Hijau, terkirim ke PMO, streak |
 | Isi ulang (`UI_REFILL`) | 3 langkah untuk PMO |
 | Dosis terlewat (`UI_MISSED`) | Merah, PMO sudah diberi tahu |
 | Pengaturan (`UI_SETTINGS`) | Bahasa EN/ID, Wi-Fi, volume, kalibrasi, daftar ulang wajah |
 
 Semua teks tersedia dalam **English** dan **Bahasa Indonesia** (`ui_state()->lang_id`).
+
+## Navigasi
+
+- Beranda, **geser kiri** (jari dari kanan ke kiri): Menu (Kesehatan, Isi ulang blister, Pengaturan; ketuk untuk membuka).
+- **Geser kanan** (jari dari kiri ke kanan): kembali (halaman → Menu → Beranda).
+- Alarm, cek wajah, PPG dalam alur, dispensing, selesai, dan terlewat muncul sendiri; geser kanan menutupnya.
+- **Tensi dan gula darah** tidak diukur alat ini. Di halaman Kesehatan, ketuk kartunya lalu isi angka dari tensimeter / glukometer. Tersimpan di layar (belum dikirim ke cloud).
+
+Simulasi di laptop (dari `ui.cpp` asli): `sh ../simulasi/buat.sh`, lalu buka `../simulasi/simulasi.html`.
 
 ## Build
 

@@ -3,13 +3,14 @@
 #include "lvgl.h"
 
 typedef enum {
-  UI_BOOT, UI_HOME, UI_ALARM, UI_FACE, UI_PPG, UI_DISPENSE, UI_DONE, UI_REFILL, UI_MISSED, UI_SETTINGS, UI_COUNT
+  UI_BOOT, UI_HOME, UI_ALARM, UI_FACE, UI_PPG, UI_DISPENSE, UI_DONE, UI_REFILL, UI_MISSED, UI_SETTINGS, UI_MENU, UI_INPUT, UI_COUNT
 } ui_screen_t;
 
 typedef enum {   // aksi dari tombol layar -> logika aplikasi
   UI_ACT_READY, UI_ACT_SNOOZE, UI_ACT_TAKE_NOW, UI_ACT_CALL_PMO, UI_ACT_REFILL_START,
   UI_ACT_CALIBRATE, UI_ACT_ENROLL_FACE, UI_ACT_LANGUAGE, UI_ACT_HOME,
-  UI_ACT_CANCEL, UI_ACT_WIFI, UI_ACT_DEVICE_ID, UI_ACT_OPEN_ALARM, UI_ACT_OPEN_REFILL, UI_ACT_MODE
+  UI_ACT_CANCEL, UI_ACT_WIFI, UI_ACT_DEVICE_ID, UI_ACT_OPEN_ALARM, UI_ACT_OPEN_REFILL, UI_ACT_MODE,
+  UI_ACT_OPEN_HEALTH, UI_ACT_OPEN_SETTINGS, UI_ACT_SAVE_VITAL
 } ui_action_t;
 
 typedef struct {
@@ -19,14 +20,18 @@ typedef struct {
   int minutes_to_dose;
   int caplets_per_dose;
   int day, total_days;
-  int blister_left;       // dari 28
-  int week_taken;         // 0..7
+  int blister_left;       // dari blister_total
+  int blister_total;      // kantong yang bisa dikeluarkan (21: kolom 4,3,2)
+  int week_taken, week_total;   // dosis terverifikasi 7 hari terakhir / dosis terjadwal 7 hari
   int alarm_left_s;       // hitung mundur respon
   int face_progress;      // 0..100
-  int hr, spo2, bp_sys, bp_dia, glucose;   // bp & glucose = estimasi
+  int hr, spo2;
+  int bp_sys, bp_dia, glucose;   // diisi manual dari tensimeter / glukometer; 0 = belum ada
+  char bp_time[12], glu_time[12];   // waktu pengisian "HH:MM dd/mm"
   bool finger;
   int disp_i, disp_n, blister_row;
   uint32_t taken_mask;    // bit (row*4+col) = kantong sudah kosong
+  uint32_t unused_mask;   // bit (row*4+col) = sel tidak terjangkau mekanisme (kolom 1)
   char done_time[6];
   int streak;
   char wifi[24];

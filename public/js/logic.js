@@ -15,6 +15,8 @@ export const ESCALATION = [
 ];
 
 export const TEMP_LIMITS = { min: 15, max: 28 };
+// min sama dengan LEMBAP_MIN di firmware/EspCam/config.h (buzzer berbunyi di bawahnya)
+export const HUMID_LIMITS = { min: 30, max: 70 };
 
 export const STATUS_META = {
   taken:   { label: "Diminum",  cls: "ok",   dot: "ok" },
@@ -176,6 +178,9 @@ export function deviceIssues(device) {
   if (Number(device.battery) <= 20) out.push({ type: "baterai", level: 2, text: `Baterai ${device.battery}%, segera dicas` });
   if (Number(device.tempC) > TEMP_LIMITS.max) out.push({ type: "suhu", level: 2, text: `Suhu ${device.tempC}°C di atas ambang ${TEMP_LIMITS.max}°C` });
   if (Number(device.tempC) < TEMP_LIMITS.min) out.push({ type: "suhu", level: 2, text: `Suhu ${device.tempC}°C di bawah ambang ${TEMP_LIMITS.min}°C` });
+  const rh = Number(device.humidity);
+  if (device.humidity != null && rh > 0 && rh < HUMID_LIMITS.min) out.push({ type: "lembap", level: 2, text: `Kelembapan ${rh}% di bawah ambang ${HUMID_LIMITS.min}%` });
+  if (rh > HUMID_LIMITS.max) out.push({ type: "lembap", level: 2, text: `Kelembapan ${rh}% di atas ambang ${HUMID_LIMITS.max}%` });
   if (st.critical) out.push({ type: "stok", level: 3, text: `Sisa ${st.left} butir, prediksi habis ${st.days} hari` });
   else if (st.low) out.push({ type: "stok", level: 1, text: `Stok menipis, cukup untuk ${st.days} hari` });
   if (device.alarmOn) out.push({ type: "alarm", level: 3, text: "Alarm aktif, dosis belum direspons" });

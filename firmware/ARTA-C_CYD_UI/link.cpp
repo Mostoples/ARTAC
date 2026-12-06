@@ -5,6 +5,7 @@
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include <Preferences.h>
 #include "arta_proto.h"
 #include "dispenser.h"
 #include "ui.h"
@@ -33,10 +34,11 @@ static volatile bool netPaused = false;
 static volatile int putCode = 0, getCode = 0, tlsErr = 0;
 static volatile uint32_t netLoop = 0;
 
+extern volatile int16_t touch_dbg[8];
 void link_diag(char *out, unsigned n) {
-  snprintf(out, n, "{\"put\":%d,\"get\":%d,\"tls\":%d,\"netLoop\":%u,\"heap\":%u,\"blok\":%u,\"paused\":%d,\"cam\":%d,\"jam\":%ld,\"uptime\":%u}",
+  snprintf(out, n, "{\"put\":%d,\"get\":%d,\"tls\":%d,\"netLoop\":%u,\"heap\":%u,\"blok\":%u,\"paused\":%d,\"cam\":%d,\"jam\":%ld,\"uptime\":%u,\"geser\":[%d,%d,%d,%d],\"mentah\":[%d,%d,%d,%d]}",
            putCode, getCode, tlsErr, (unsigned)netLoop, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
-           (int)netPaused, (int)link_cam_ok(), (long)time(nullptr), (unsigned)(millis() / 1000));
+           (int)netPaused, (int)link_cam_ok(), (long)time(nullptr), (unsigned)(millis() / 1000), touch_dbg[0], touch_dbg[1], touch_dbg[2], touch_dbg[3], touch_dbg[4], touch_dbg[5], touch_dbg[6], touch_dbg[7]);
 }
 
 void link_pause(bool p) { netPaused = p; }
@@ -140,15 +142,62 @@ static int to_min(const char *hhmm) {
   return sscanf(hhmm, "%d:%d", &h, &m) == 2 ? h * 60 + m : -1;
 }
 
+// ---------------------------------------------------------------- riwayat minum obat (NVS)
+// Jumlah dosis terverifikasi per hari untuk 32 hari terakhir -> hari ke-, minggu ini, beruntun.
+#define LAMA_PENGOBATAN 180                                   // hari (TB: 6 bulan)
+static const uint8_t JADWAL_HARIAN = sizeof((uint8_t[][2]){ARTA_JADWAL}) / 2;
+static Preferences rw;
+static uint8_t hariN[32];
+static int32_t hariAkhir = -1, hariMulai = -1;
+
+static int32_t hariIni() {                                    // nomor hari lokal, -1 bila jam belum sinkron
+  struct tm t;
+  if (!jam_lokal(&t)) return -1;
+  return (int32_t)((time(nullptr) + GMT_OFFSET) / 86400);
+}
+static bool riwayat_geser() {                                 // nolkan hari yang terlewati; false bila jam belum sinkron
+  int32_t d = hariIni();
+  if (d < 0) return false;
+  if (hariMulai < 0) { hariMulai = d; rw.putInt("mulai", d); }   // hari pertama pengobatan = hari pertama alat tersinkron
+  if (hariAkhir < 0 || d - hariAkhir >= 32) memset(hariN, 0, sizeof hariN);
+  else for (int32_t x = hariAkhir + 1; x <= d; x++) hariN[x % 32] = 0;
+  if (d != hariAkhir) { hariAkhir = d; rw.putInt("akhir", d); rw.putBytes("n", hariN, sizeof hariN); }
+  return true;
+}
+static void riwayat_catat() {
+  if (!riwayat_geser()) return;
+  hariN[hariAkhir % 32]++;
+  rw.putBytes("n", hariN, sizeof hariN);
+}
+static void riwayat_tampil(ui_state_t *S) {
+  if (!riwayat_geser()) return;
+  S->day = hariAkhir - hariMulai + 1;
+  S->total_days = LAMA_PENGOBATAN;
+  int minggu = 0, hari7 = min(7, S->day);
+  for (int i = 0; i < hari7; i++) minggu += hariN[(hariAkhir - i) % 32];
+  S->week_taken = minggu; S->week_total = hari7 * JADWAL_HARIAN;
+  int beruntun = 0;                                           // hari berturut-turut dengan semua dosis diminum
+  for (int i = hariN[hariAkhir % 32] >= JADWAL_HARIAN ? 0 : 1; i < 32 && i < S->day; i++, beruntun++)
+    if (hariN[(hariAkhir - i) % 32] < JADWAL_HARIAN) break;
+  S->streak = beruntun;
+}
+
 static void apply_status(const disp_status_t &n) {
   ui_state_t *S = ui_state();
   static int prevState = -1, prevTaken = -1;
   S->blister_left = max(0, TOTAL_OBAT - n.used);
   S->disp_n = 1; S->caplets_per_dose = 1;
-  S->taken_mask = (1UL << n.used) - 1;                     // bit (baris*4+kolom), urutan sama dengan kantong
+  // sel layar = baris*4 + (kolom fisik-1); kantong 0.. berurutan kolom 2,3,4 tiap baris
+  #define SEL(p) (((p) / KOLOM) * KOLOM_FISIK_TOTAL + disp_kolom_fisik(p) - 1)
+  S->blister_total = TOTAL_OBAT;
+  S->taken_mask = 0; S->unused_mask = 0;
+  for (int p = 0; p < n.used && p < TOTAL_OBAT; p++) S->taken_mask |= 1UL << SEL(p);
+  for (int c = 0; c < BARIS * KOLOM_FISIK_TOTAL; c++) S->unused_mask |= 1UL << c;
+  for (int p = 0; p < TOTAL_OBAT; p++) S->unused_mask &= ~(1UL << SEL(p));
   bool aktif = n.state == DS_KELUAR || n.state == DS_TUNGGU;
   int pk = n.state == DS_TUNGGU ? n.used - 1 : n.used;     // kantong yang sedang dikerjakan
-  S->cur_cell = (aktif && pk >= 0 && pk < TOTAL_OBAT) ? pk : -1;
+  S->cur_cell = (aktif && pk >= 0 && pk < TOTAL_OBAT) ? SEL(pk) : -1;
+  #undef SEL
   S->blister_row = constrain(pk, 0, TOTAL_OBAT - 1) / KOLOM + 1;
   S->disp_i = n.state == DS_KELUAR ? 0 : 1;
   S->autonomous = (n.mode == 'A');
@@ -157,7 +206,7 @@ static void apply_status(const disp_status_t &n) {
     bool dariTunggu = prevState == DS_TUNGGU;
     if (aktif && (prevState == DS_SIAP || prevState == DS_HABIS)) ui_show(UI_DISPENSE);
     else if (dariTunggu && n.taken > prevTaken) {
-      strlcpy(S->done_time, S->clock, sizeof S->done_time); S->streak++; S->week_taken = min(7, S->week_taken + 1); ui_show(UI_DONE);
+      strlcpy(S->done_time, S->clock, sizeof S->done_time); riwayat_catat(); riwayat_tampil(S); ui_show(UI_DONE);
     } else if (dariTunggu) ui_show(UI_MISSED);
     if (n.state == DS_HABIS) ui_toast(S->lang_id ? "Blister habis - minta PMO isi ulang" : "Blister empty - ask your PMO to refill");
   }
@@ -174,13 +223,22 @@ void link_tick(void) {
   disp_tick();
 
   disp_status_t n; disp_status(&n);
+
+  // mode manual: alarm saat jadwal tiba, diulang tiap 5 menit selama dosis belum diambil
+  static uint32_t tAlarm = 0;
+  static bool alarmPernah = false;
+  if (!n.jadwal) alarmPernah = false;
+  else if (n.mode == 'M' && ui_current() == UI_HOME && (!alarmPernah || millis() - tAlarm > 300000)) {
+    alarmPernah = true; tAlarm = millis();
+    S->alarm_left_s = n.sisa_s; ui_show(UI_ALARM); link_bip(5);
+  }
   if (n.mode != last.mode || n.used != last.used || n.taken != last.taken || n.state != last.state || strcmp(n.next, last.next)) {
     last = n;
     portENTER_CRITICAL(&mux); pubStatus = n; portEXIT_CRITICAL(&mux);
     apply_status(n);
   }
 
-  if (millis() - lastSend >= ARTA_KIRIM_MS) { lastSend = millis(); artaKirim(ctl, ARTA_MSG_KONTROL); }
+  if (millis() - lastSend >= ARTA_KIRIM_MS) { lastSend = millis(); ctl.ppgAktif = ui_current() == UI_PPG; artaKirim(ctl, ARTA_MSG_KONTROL); }
 
   bool camOk = link_cam_ok();
   if (camOk != lastCam) {
@@ -195,6 +253,8 @@ void link_tick(void) {
       snprintf(S->clock, sizeof S->clock, "%02d:%02d", ti.tm_hour, ti.tm_min);
       int nx = to_min(S->next_dose);
       if (nx >= 0) { int d = nx - (ti.tm_hour * 60 + ti.tm_min); if (d < 0) d += 1440; S->minutes_to_dose = d; }
+      S->alarm_left_s = n.jadwal ? n.sisa_s : S->minutes_to_dose * 60;
+      riwayat_tampil(S);
     }
     ArtaSensor c; Watch w;
     portENTER_CRITICAL(&mux); c = cam; w = netWatch; portEXIT_CRITICAL(&mux);
@@ -218,6 +278,12 @@ void link_init(void) {
   strlcpy(S->wifi, "...", sizeof S->wifi);
   S->cur_cell = -1; S->online = false; S->autonomous = true;
   S->hr = 0; S->spo2 = 0; S->finger = false;
+  // tidak ada angka contoh: kosong ("--") sampai data asli datang
+  S->humidity = -1; S->battery = -1; S->day = 0; S->week_taken = 0; S->week_total = 0; S->streak = 0;
+  S->total_days = LAMA_PENGOBATAN; strlcpy(S->done_time, "--:--", sizeof S->done_time);
+  rw.begin("riwayat", false);
+  hariMulai = rw.getInt("mulai", -1); hariAkhir = rw.getInt("akhir", -1);
+  if (rw.getBytes("n", hariN, sizeof hariN) != sizeof hariN) memset(hariN, 0, sizeof hariN);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);               // supaya paket ESP-NOW tidak terlewat
   WiFi.setAutoReconnect(true);        // selanjutnya diatur artaWifiJaga()

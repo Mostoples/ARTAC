@@ -18,12 +18,22 @@
 static const float BARIS1_DEG     = 17.2f;     // servo vertical di baris 1
 static const float DEG_PER_BARIS  = 19.6f;     // baris 7 = 134,8 derajat
 static const float KELUAR_DEG     = 0.0f;      // posisi masuk/keluar wadah (isi ulang)
-static const float KOLOM_DEG[KOLOM] = {71.4f, 82.0f, 91.5f, 101.0f};   // dikoreksi di alat; desain: 71,4 / 83,9 / 96,1 / 108,6
+// Urutan pemakaian kolom tiap baris: kolom fisik 2 -> 3 -> 4, lalu baris berikutnya kembali ke kolom 2
+// (kolom 1 tidak terjangkau). Urutan naik dipakai karena gerak 4 -> 3 tidak pernah sampai tepat.
+static const int   KOLOM_FISIK[KOLOM] = {2, 3, 4};
+static const float KOLOM_DEG[KOLOM]   = {79.0f, 96.5f, 111.0f};   // sudut horizontal kolom 2 / 3 / 4 (hasil kalibrasi)
 static const float PELATUK_NAIK   = 0.0f;
 static const float PELATUK_TEMBUS = 180.0f;
 static const int   SERVO_MIN_US   = 500;       // MG90S: 500 us = 0 derajat, 2400 us = 180
 static const int   SERVO_MAX_US   = 2400;
-static const uint32_t MS_PER_DERAJAT = 15;
+static const uint32_t MS_PER_DERAJAT = 12;     // sama dengan firmware/test
+static const float    DERAJAT_HORIZONTAL = 180.0f; // batas derajat per panggilan: 180 = langsung ke target (sat set)
+static const float    DERAJAT_MAKS_LAIN  = 8.0f;   // vertical/pelatuk: batas lompatan bila loop sempat macet
+// Servo horizontal punya celah (backlash): dari arah sudut besar (kolom 4 -> 3) kereta berhenti sebelum target.
+// Karena itu bila sudut turun, kereta dibawa LEWAT_DEG di bawah target dulu, lalu naik ke target,
+// sehingga kolom selalu didekati dari arah yang sama seperti kolom 2 -> 3 (yang terbukti tepat).
+static const float    LEWAT_DEG = 0.0f;           // 0 = mati (tidak membantu di alat; urutan kolom sekarang 2 -> 3 -> 4)
+static const uint32_t LEWAT_MS  = 350;           // waktu servo mencapai titik lewat sebelum naik ke target
 static const uint32_t TAHAN_MS       = 500;    // pelatuk ditahan di bawah
 static const uint32_t JEDA_POSISI_MS = 300;
 
@@ -36,24 +46,37 @@ static const uint32_t TUNGGU_VERIFIKASI_MS = 150000;  // CAM memantau maks 120 d
 static const uint32_t CAM_HILANG_MS        = 30000;
 
 // ================= servo (LEDC langsung, karena IO1 ikut dipakai) =================
-struct Sumbu { uint8_t pin; float pos, target; };
-static Sumbu sv = {PIN_VERTIKAL, 0, 0}, sh = {PIN_HORIZONTAL, 0, 0}, sp = {PIN_PELATUK, 0, 0};
+struct Sumbu { uint8_t pin; float pos, target, maks; uint32_t t; bool jalan; float lewat; bool tahap; };   // maks = derajat per panggilan
+static Sumbu sv = {PIN_VERTIKAL, 0, 0, DERAJAT_MAKS_LAIN}, sh = {PIN_HORIZONTAL, 0, 0, DERAJAT_HORIZONTAL, 0, false, LEWAT_DEG},
+             sp = {PIN_PELATUK, 0, 0, DERAJAT_MAKS_LAIN};
 
 static void tulis(Sumbu &s) {
   float us = SERVO_MIN_US + constrain(s.pos, 0.0f, 180.0f) / 180.0f * (SERVO_MAX_US - SERVO_MIN_US);
   ledcWrite(s.pin, (uint32_t)(us * 16384.0f / 20000.0f));      // 50 Hz, 14 bit
 }
 
-// Gerak 1 derajat per MS_PER_DERAJAT; true bila sudah sampai.
+// Gerak berbasis waktu: 1 derajat per MS_PER_DERAJAT berapa pun lamanya satu putaran loop
+// (render LVGL bisa puluhan ms), dibatasi s.maks derajat per panggilan. true bila sudah sampai.
 static bool gerak(Sumbu &s) {
-  static uint32_t t = 0;
-  if (s.pos == s.target) return true;
-  if (millis() - t < MS_PER_DERAJAT) return false;
-  t = millis();
+  if (s.pos == s.target && !s.tahap) { s.jalan = false; return true; }
+  uint32_t now = millis();
+  if (s.maks >= 180.0f) {                                         // sumbu instan (horizontal)
+    if (!s.tahap && s.lewat > 0 && s.target < s.pos) {            // sudut turun: lewati target dulu
+      s.pos = s.target - s.lewat; tulis(s); s.tahap = true; s.t = now; return false;
+    }
+    if (s.tahap && now - s.t < LEWAT_MS) return false;
+    s.tahap = false; s.pos = s.target; tulis(s); s.jalan = false;
+    return true;
+  }
+  if (!s.jalan) { s.jalan = true; s.t = now - MS_PER_DERAJAT; }   // langkah pertama langsung
+  float boleh = min((float)(now - s.t) / MS_PER_DERAJAT, s.maks);
+  if (boleh <= 0) return false;
+  s.t = now;
   float d = s.target - s.pos;
-  s.pos += constrain(d, -1.0f, 1.0f);
+  s.pos += constrain(d, -boleh, boleh);
   tulis(s);
-  return s.pos == s.target;
+  if (s.pos == s.target) { s.jalan = false; return true; }
+  return false;
 }
 
 // ================= keadaan =================
@@ -70,6 +93,7 @@ static float parkirDeg = 0;
 
 static float sudutBaris(int p) { return BARIS1_DEG + (p / KOLOM) * DEG_PER_BARIS; }
 static float sudutKolom(int p) { return KOLOM_DEG[p % KOLOM]; }
+int disp_kolom_fisik(int p) { return KOLOM_FISIK[p % KOLOM]; }
 static void ke(Langkah l) { langkah = l; tLangkah = millis(); }
 static void simpan() { prefs.putInt("idx", used); prefs.putInt("ambil", taken); prefs.putChar("mode", mode); }
 
@@ -105,7 +129,8 @@ void disp_cmd(const char *c) {
     if (mode != 'M') link_msg("Ganti ke mode manual dulu");
     else mulai();
   } else if (!strcmp(c, "TAKE")) {
-    mulai();
+    if (mode == 'A' && !kunciJendela()) link_msg("Belum jadwal minum obat");
+    else mulai();
   } else if (!strcmp(c, "RESET")) {
     if (langkah != DIAM && langkah != PARKIR) { link_msg("Sedang bekerja"); return; }
     used = 0; taken = 0; simpan();
@@ -117,16 +142,19 @@ void disp_cmd(const char *c) {
   }
 }
 
-// Uji kalibrasi: kereta berhenti di kolom 1..4 lalu kembali. Pelatuk tetap naik, vertical diam.
+// Uji kalibrasi: kereta berhenti di kolom 2, 3, 4 lalu kembali. Pelatuk tetap naik, vertical diam.
 static const uint32_t UJI_TAHAN_MS = 3000;
-static int ujiKe = 0;                  // 0..3 = kolom 1..4, 4 = kembali ke kolom semula
+static int ujiKe = 0;                  // 0..KOLOM-1 = urutan kolom (2,3,4), KOLOM = kembali ke kolom semula
 
 bool disp_uji(int kolom, float sudut) {
   if (langkah != DIAM) return false;
-  bool satu = kolom >= 1 && kolom <= KOLOM;   // satu kolom: pindah ke sana lalu diam
+  int idx = -1;                                // kolom fisik (2..4) -> urutan di KOLOM_DEG
+  for (int i = 0; i < KOLOM; i++) if (KOLOM_FISIK[i] == kolom) idx = i;
+  bool satu = idx >= 0;                        // satu kolom: pindah ke sana lalu diam
   bool bebas = sudut >= 60 && sudut <= 120;    // sudut langsung, dibatasi agar tuas tidak mentok
+  if (kolom && !satu && !bebas) return false;  // kolom 1 / di luar jangkauan
   ujiKe = satu || bebas ? KOLOM : 0;
-  sp.target = PELATUK_NAIK; sh.target = bebas ? sudut : sudutKolom(satu ? kolom - 1 : 0);
+  sp.target = PELATUK_NAIK; sh.target = bebas ? sudut : sudutKolom(satu ? idx : 0);
   ke(UJI);
   return true;
 }
@@ -205,8 +233,18 @@ void disp_status(disp_status_t *o) {
   else if (langkah != DIAM && langkah != PARKIR && langkah != UJI) o->state = DS_KELUAR;
   else o->state = used >= TOTAL_OBAT ? DS_HABIS : DS_SIAP;
   strlcpy(o->next, "--:--", sizeof o->next);
+  uint32_t k = kunciJendela();
+  o->jadwal = k && k != doseDone && used < TOTAL_OBAT;
+  o->sisa_s = 0;
   struct tm t;
   if (jam_lokal(&t)) {
+    if (k) {                                   // detik tersisa sampai jendela jadwal ini tutup
+      int now = t.tm_hour * 60 + t.tm_min;
+      for (int i = 0; i < JUMLAH_JADWAL; i++) {
+        int j = JADWAL[i].jam * 60 + JADWAL[i].menit;
+        if (now >= j && now < j + JENDELA_MENIT) o->sisa_s = (j + JENDELA_MENIT - now) * 60 - t.tm_sec;
+      }
+    }
     int now = t.tm_hour * 60 + t.tm_min, best = -1, first = -1;
     for (int i = 0; i < JUMLAH_JADWAL; i++) {
       int j = JADWAL[i].jam * 60 + JADWAL[i].menit;

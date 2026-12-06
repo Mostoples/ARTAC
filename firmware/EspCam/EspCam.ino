@@ -59,13 +59,14 @@ static ArtaKontrol ctl = {};                     // perintah terakhir dari layar
 static ArtaSensor laporan = {};                  // keadaan yang dikirim ke layar
 static volatile uint8_t bipAntre = 0;
 static volatile bool otaJalan = false;
+static volatile uint32_t tKontrol = 0;     // terakhir menerima pesan dari layar
 
 static void onNow(const esp_now_recv_info_t*, const uint8_t* data, int len) {
   ArtaKontrol m;
   if (!artaCocok(data, len, ARTA_MSG_KONTROL, m)) return;
   static bool pertama = true; static uint8_t seq = 0;
   portENTER_CRITICAL(&mux);
-  ctl = m;
+  ctl = m; tKontrol = millis();
   if (!pertama && m.bipSeq != seq) bipAntre = m.bipJumlah;
   pertama = false; seq = m.bipSeq;
   portEXIT_CRITICAL(&mux);
@@ -99,6 +100,7 @@ static void lapor(uint32_t watchId, uint8_t status) {
 static DHT dht(PIN_DHT, DHT22);
 static MAX30105 ppg;
 static bool maxOk = false;
+static bool alarmLingkungan = false;       // suhu/lembap di bawah batas normal
 
 static void sensorBegin() {
   dht.begin();
@@ -113,6 +115,21 @@ static void ppgTick() {
   static float rates[4]; static int rn = 0, ri = 0; static uint32_t lastBeat = 0, nextSpo2 = 0;
   static float dcR = 0, dcI = 0, acR = 0, acI = 0, spo2 = 0; static int hr = -1; static bool jari = false;
   if (!maxOk) return;
+  // MAX30102 hanya menyala selama layar membuka halaman Kesehatan (dan layar masih terdengar)
+  static bool nyala = true;                                // setelah setup() sensor menyala
+  bool perlu;
+  portENTER_CRITICAL(&mux); perlu = ctl.ppgAktif && millis() - tKontrol < 3000; portEXIT_CRITICAL(&mux);
+  if (perlu != nyala) {
+    nyala = perlu;
+    if (nyala) { ppg.wakeUp(); ppg.clearFIFO(); } else ppg.shutDown();
+  }
+  if (!nyala) {
+    if (jari || hr >= 0) {
+      jari = false; rn = ri = 0; lastBeat = 0; dcR = dcI = acR = acI = spo2 = 0; hr = -1;
+      portENTER_CRITICAL(&mux); laporan.jari = 0; laporan.hr = laporan.spo2 = -1; portEXIT_CRITICAL(&mux);
+    }
+    return;
+  }
   ppg.check();
   while (ppg.available()) {
     uint32_t red = ppg.getFIFORed(), ir = ppg.getFIFOIR(), now = millis();
@@ -151,6 +168,25 @@ static void dhtTick() {
   t = millis();
   float s = dht.readTemperature(), h = dht.readHumidity();
   portENTER_CRITICAL(&mux); laporan.suhu = s; laporan.lembap = h; portEXIT_CRITICAL(&mux);
+
+  // alarm lingkungan dengan histeresis; pembacaan gagal (NaN) tidak memicu alarm
+  bool lama = alarmLingkungan;
+  if (isnan(s) || isnan(h)) alarmLingkungan = false;
+  else if (s < SUHU_MIN || h < LEMBAP_MIN) alarmLingkungan = true;
+  else if (s >= SUHU_MIN + SUHU_HIST && h >= LEMBAP_MIN + LEMBAP_HIST) alarmLingkungan = false;
+  if (alarmLingkungan != lama)
+    Serial.printf("ALARM lingkungan %s (suhu %.1f lembap %.1f)\n", alarmLingkungan ? "AKTIF" : "padam", s, h);
+}
+
+// Bunyikan ALARM_BIP bip tiap ALARM_ULANG_MS selama alarm aktif (langsung saat baru aktif).
+static void alarmTick() {
+  static uint32_t t = 0; static bool aktifLalu = false;
+  if (!alarmLingkungan) { aktifLalu = false; return; }
+  if (otaJalan || bipAntre) return;                          // jangan menimpa bip dari layar
+  if (!aktifLalu || millis() - t >= ALARM_ULANG_MS) {
+    aktifLalu = true; t = millis();
+    bipAntre = ALARM_BIP;
+  }
 }
 
 // ---------------------------------------------------------------- kamera
@@ -361,8 +397,8 @@ static void handleCapture() {
 static void handleSensor() {   // nilai sensor via WiFi: http://arta-cam.local/sensor
   ArtaSensor m; portENTER_CRITICAL(&mux); m = laporan; portEXIT_CRITICAL(&mux);
   char b[160];
-  snprintf(b, sizeof b, "{\"suhu\":%.1f,\"lembap\":%.1f,\"maxOk\":%d,\"jari\":%d,\"hr\":%d,\"spo2\":%d,\"kameraOk\":%d}",
-           isnan((float)m.suhu) ? -1.0f : (float)m.suhu, isnan((float)m.lembap) ? -1.0f : (float)m.lembap, (int)maxOk, (int)m.jari, (int)m.hr, (int)m.spo2, (int)m.kameraOk);
+  snprintf(b, sizeof b, "{\"suhu\":%.1f,\"lembap\":%.1f,\"maxOk\":%d,\"jari\":%d,\"hr\":%d,\"spo2\":%d,\"kameraOk\":%d,\"alarm\":%d}",
+           isnan((float)m.suhu) ? -1.0f : (float)m.suhu, isnan((float)m.lembap) ? -1.0f : (float)m.lembap, (int)maxOk, (int)m.jari, (int)m.hr, (int)m.spo2, (int)m.kameraOk, (int)alarmLingkungan);
   web.sendHeader("Cache-Control", "no-store"); web.send(200, "application/json", b);
 }
 
@@ -398,6 +434,7 @@ void loop() {
   web.handleClient();
   ppgTick();
   dhtTick();
+  alarmTick();
   linkTick();
 
   String line;
@@ -406,7 +443,7 @@ void loop() {
     if (line == "snap") captureSession("manual", 0);
     else if (line == "watch") Serial.printf("WATCH uji: %d\n", watchSession(0, 0));
     else if (line == "bip") bipAntre = 3;
-    else if (line == "sensor") Serial.printf("suhu %.1f lembap %.1f | max %d jari %d hr %d spo2 %d | wifi %d\n", (float)laporan.suhu, (float)laporan.lembap, maxOk, laporan.jari, (int)laporan.hr, (int)laporan.spo2, (int)(WiFi.status() == WL_CONNECTED));
+    else if (line == "sensor") Serial.printf("suhu %.1f lembap %.1f alarm %d | max %d jari %d hr %d spo2 %d | wifi %d\n", (float)laporan.suhu, (float)laporan.lembap, (int)alarmLingkungan, maxOk, laporan.jari, (int)laporan.hr, (int)laporan.spo2, (int)(WiFi.status() == WL_CONNECTED));
     else if (line == "scan") { int n = WiFi.scanNetworks(); for (int i = 0; i < n; i++) Serial.printf("  %-24s %4d dBm ch%d enc%d\n", WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i), (int)WiFi.encryptionType(i)); }
   }
 }

@@ -18,7 +18,9 @@
  *                                 -> layar merah "BAHAYA"
  *   D. Biometrik + Quick Symptom Logger 1-tap
  *   E. SOS (konfirmasi + hitung mundur otomatis) & pengingat
- *   UI : 3 layar geser (Utama / Keluhan 2x2 / Biometrik & SOS)
+ *   F. Kesehatan mental : EDA/GSR (indikasi stres, eda.h) + skala kesepian
+ *                         UCLA-3 (3 butir, skor 3-9, >=6 kesepian) tiap 7 hari
+ *   UI : 4 layar geser (Utama / Keluhan 2x2 / Biometrik & SOS / Perasaan)
  *   Offline-first : jadwal & status di NVS (Preferences), log keluhan/event
  *                   di LittleFS lalu di-sync otomatis saat WiFi tersedia.
  *
@@ -29,7 +31,7 @@
  *
  *  UJI TANPA HARDWARE LAIN - perintah Serial Monitor (115200):
  *    taken | open | near | far | auto | sos | sched HH:MM | day N
- *    time YYYY-MM-DD HH:MM:SS | untake | status
+ *    time YYYY-MM-DD HH:MM:SS | untake | status | eda | sepi | sepi log
  * ============================================================================
  */
 
@@ -39,9 +41,11 @@
 #include "FreeSansBold12pt7b.h"
 #include "FreeSansBold9pt7b.h"
 #include "AAFonts.h"
+#include "splash_logo.h"
 #include <Wire.h>
 #include "battery.h"
 #include "vitals.h"
+#include "eda.h"
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <WiFi.h>
@@ -179,11 +183,18 @@ static time_t lastProxAlert = 0;
 // biometrik
 static int   hr = -1, spo2 = -1;
 static float tempC = -1;
+static float edaUs = -1; static int stressLvl = -1;   // EDA: konduktansi kulit & tingkat stres (-1 = belum ada)
+// Skala kesepian UCLA-3 (Hughes dkk. 2004): 3 butir, jawaban 1-3, skor 3-9, >= 6 = kesepian (Steptoe dkk. 2013)
+#define LONELY_EVERY_DAYS   7
+#define LONELY_CUTOFF       6
+static int8_t lonScore = -1; static time_t lonAt = 0, lonSnooze = 0;
+static uint8_t qIdx = 0, qAns[3] = {0};
 
 // UI
-enum Overlay : uint8_t { OV_NONE, OV_TOAST, OV_TAKEN, OV_PROX, OV_ALARM, OV_SOS, OV_DANGER };
+enum Overlay : uint8_t { OV_NONE, OV_TOAST, OV_QUIZ, OV_TAKEN, OV_PROX, OV_ALARM, OV_SOS, OV_DANGER };
 static Overlay ov = OV_NONE;
-static uint8_t page = 0;                       // 0 utama, 1 keluhan, 2 vital+SOS
+#define NPAGE 4
+static uint8_t page = 0;                       // 0 utama, 1 keluhan, 2 vital+SOS, 3 perasaan (EDA + kesepian)
 static bool    fullRedraw = true;
 static uint32_t ovSince = 0, ovAux = 0;
 static char    toastMsg[32] = "";
@@ -241,6 +252,7 @@ static void loadState() {
   escFor    = (time_t)prefs.getLong64("esc", 0);
   missedFor = (time_t)prefs.getLong64("miss", 0);
   userKg = prefs.getFloat("kg", USER_WEIGHT_KG); userCm = prefs.getFloat("cm", USER_HEIGHT_CM);
+  lonScore = prefs.getChar("lon", -1); lonAt = (time_t)prefs.getLong64("lonT", 0);
 }
 static void saveSched() {
   prefs.putUChar("n", schedN);
@@ -287,6 +299,66 @@ static bool fbPutWatch(const String& body) {
   int code = http.PUT(body);
   http.end();
   return code >= 200 && code < 300;
+}
+
+// ---- Hasil kuesioner kesepian: disimpan permanen + dikirim ke RTDB /arta/<id>/lonely/<ts> ----
+//   /lonely_hist.jsonl : riwayat lokal (tidak dihapus saat terkirim, dipangkas bila > 6 KB)
+//   /lonely_out.jsonl  : antrean yang belum terkirim. Kunci = ts, jadi kirim ulang tidak menggandakan data.
+static volatile bool lonFlushNow = false;
+static void trimFile(const char* path, size_t maxBytes) {
+  File f = LittleFS.open(path, FILE_READ);
+  if (!f || f.size() <= maxBytes) { if (f) f.close(); return; }
+  f.seek(f.size() - maxBytes / 2); f.readStringUntil('\n');            // buang baris terpotong
+  String rest = f.readString(); f.close();
+  File w = LittleFS.open(path, FILE_WRITE); if (w) { w.print(rest); w.close(); }
+}
+static bool lonelySave(time_t ts, int score, const uint8_t* q) {
+  char line[96];
+  snprintf(line, sizeof line, "{\"ts\":%ld,\"score\":%d,\"q1\":%d,\"q2\":%d,\"q3\":%d,\"lonely\":%s}",
+           (long)ts, score, q[0], q[1], q[2], score >= LONELY_CUTOFF ? "true" : "false");
+  bool ok = true;
+  for (const char* path : {"/lonely_hist.jsonl", "/lonely_out.jsonl"}) {
+    File f = LittleFS.open(path, FILE_APPEND);
+    if (!f || f.println(line) == 0) ok = false;
+    if (f) f.close();
+  }
+  trimFile("/lonely_hist.jsonl", 6000);
+  Serial.printf("[SEPI] %s %s\n", ok ? "tersimpan" : "GAGAL simpan", line);
+  return ok;
+}
+static bool fbPutPath(const String& path, const String& body) {
+  if (!FIREBASE_URL[0] || WiFi.status() != WL_CONNECTED) return false;
+  WiFiClientSecure cli; cli.setInsecure();
+  HTTPClient http;
+  String url = String(FIREBASE_URL) + "/arta/" + PATIENT_ID + path + ".json";
+  if (FIREBASE_AUTH[0]) url += String("?auth=") + FIREBASE_AUTH;
+  if (!http.begin(cli, url)) return false;
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(5000);
+  int code = http.PUT(body);
+  http.end();
+  if (code < 200 || code >= 300) Serial.printf("[FB] PUT %s -> %d\n", path.c_str(), code);
+  return code >= 200 && code < 300;
+}
+static int lonelyPending() {
+  File f = LittleFS.open("/lonely_out.jsonl", FILE_READ); if (!f) return 0;
+  int n = 0; while (f.available()) { String l = f.readStringUntil('\n'); if (l.length() > 5) n++; } f.close(); return n;
+}
+static void lonelyFlush() {
+  if (!LittleFS.exists("/lonely_out.jsonl") || WiFi.status() != WL_CONNECTED) return;
+  File f = LittleFS.open("/lonely_out.jsonl", FILE_READ); if (!f) return;
+  String keep; int sent = 0, failed = 0;
+  while (f.available()) {
+    String l = f.readStringUntil('\n'); l.trim();
+    if (l.length() < 5) continue;
+    long ts = 0; int i = l.indexOf("\"ts\":"); if (i >= 0) ts = atol(l.c_str() + i + 5);
+    if (ts > 0 && !failed && fbPutPath(String("/lonely/") + ts, l)) sent++;
+    else { keep += l; keep += '\n'; failed++; }
+  }
+  f.close();
+  if (!keep.length()) LittleFS.remove("/lonely_out.jsonl");
+  else if (sent) { File w = LittleFS.open("/lonely_out.jsonl", FILE_WRITE); if (w) { w.print(keep); w.close(); } }
+  if (sent || failed) Serial.printf("[SEPI] terkirim %d, tertunda %d\n", sent, failed);
 }
 
 static void syncQueue() {
@@ -623,6 +695,13 @@ static void readVitals() {
   if (!vit::d.hasMax) { hr = 78 + (int)(6 * sin(millis() / 9000.0)); spo2 = 97 + (int)(1.4 * sin(millis() / 15000.0)); }
   if (!vit::d.hasMlx) tempC = 36.7f + 0.2f * sin(millis() / 30000.0);
 #endif
+  const uint32_t EDA_STALE = 60UL * 60000UL;
+  bool edaOk = eda::d.at && now - eda::d.at < EDA_STALE;
+  edaUs = edaOk || eda::d.contact ? eda::d.us : -1;
+  stressLvl = edaOk ? eda::d.stress : -1;
+#if DEMO_VITALS
+  if (!eda::d.has) { edaUs = 4.0f + 1.5f * sin(millis() / 20000.0); stressLvl = edaUs > 5 ? 1 : 0; }
+#endif
 }
 
 // ============================================================================
@@ -823,8 +902,8 @@ static const char* HARI_U[] = {"MINGGU", "SENIN", "SELASA", "RABU", "KAMIS", "JU
 static const char* BULAN_U[] = {"JAN", "FEB", "MAR", "APR", "MEI", "JUN", "JUL", "AGU", "SEP", "OKT", "NOV", "DES"};
 
 static void pageDotsA() {
-  for (int i = 0; i < 3; i++) {
-    int x = 120 + (i - 1) * 14;
+  for (int i = 0; i < NPAGE; i++) {
+    int x = 120 - (NPAGE - 1) * 7 + i * 14;
     gfx->fillRect(x - 5, 267, 10, 10, COL_BG);
     if (i == page) gfx->fillCircle(x, 272, 3, COL_TXT); else gfx->fillCircle(x, 272, 2, COL_CARD2);
   }
@@ -1170,6 +1249,100 @@ static void pill(const Rc& r, const char* label, uint16_t fill, uint16_t tc, uin
   aaText(label, r.x + r.w / 2, r.y + r.h / 2 + f.asc / 2, f, tc, fill);
 }
 
+// ------------------------------------------------------------------ PERASAAN (EDA + KESEPIAN)
+static const Rc LON_BTN = {24, 220, 192, 34};
+static const uint16_t STRESS_C[3] = {C565(48,209,88), C565(255,159,10), C565(255,69,58)};
+static void drawFeel(bool full) {
+  static char ce[48], cl[48];
+  if (full) {
+    gfx->fillScreen(COL_BG);
+    aaText("Perasaan", 120, 32, AA_26, COL_TXT, COL_BG);
+    aaRRect(14, 44, 212, 102, 16, COL_CARD, COL_BG);
+    aaText("Tingkat stres (EDA)", 28, 66, AA_16, COL_SUB, COL_CARD, -1);
+    aaRRect(14, 152, 212, 110, 16, COL_CARD, COL_BG);
+    aaText("Rasa kesepian", 28, 174, AA_16, COL_SUB, COL_CARD, -1);
+    pill(LON_BTN, "Isi kuesioner", COL_BLUE, COL_TXT, COL_CARD, AA_16);
+    pageDotsA();
+    ce[0] = cl[0] = 0;
+  }
+  // --- EDA
+  const char* lv; uint16_t lc; char u[16], sub[32];
+  if (stressLvl >= 0) { lv = eda::label(stressLvl); lc = STRESS_C[stressLvl]; }
+  else { lv = eda::d.measuring ? "Mengukur..." : "--"; lc = COL_SUB; }
+  if (edaUs > 0) snprintf(u, sizeof u, "%.1f uS", edaUs); else strcpy(u, "");
+  if (!eda::d.has && edaUs <= 0) strcpy(sub, "Sensor GSR tidak ada");
+  else if (eda::d.measuring && !eda::d.contact) strcpy(sub, "Tempelkan sensor ke kulit");
+  else if (stressLvl >= 0) snprintf(sub, sizeof sub, "%.1f respons / menit", (float)eda::d.scrPerMin);
+  else strcpy(sub, eda::d.measuring ? "Tetap tenang sebentar" : "Belum ada data");
+  char k[48]; snprintf(k, sizeof k, "%s|%u|%s|%s", lv, lc, u, sub);
+  if (strcmp(ce, k)) {
+    strcpy(ce, k);
+    aaText(lv, 28, 104, aaFit(lv, 120, AA_32, AA_26), lc, COL_CARD, -1, 124);
+    aaText(u, 214, 104, AA_16, COL_TXT, COL_CARD, 1, 70);
+    aaText(sub, 28, 132, AA_16, COL_SUB, COL_CARD, -1, 190);
+  }
+  // --- Kesepian (UCLA-3)
+  char sc[16], dt[16] = "";
+  uint16_t sCol = COL_SUB;
+  if (lonScore >= 3) { snprintf(sc, sizeof sc, "%d/9 %s", lonScore, lonScore >= LONELY_CUTOFF ? "Tinggi" : "Rendah"); sCol = lonScore >= LONELY_CUTOFF ? COL_ORANGE : COL_AGREEN; }
+  else strcpy(sc, "Belum diisi");
+  if (lonAt) { struct tm t; localtime_r(&lonAt, &t); snprintf(dt, sizeof dt, "%d %s", t.tm_mday, BULAN[t.tm_mon]); }
+  snprintf(k, sizeof k, "%s|%s", sc, dt);
+  if (strcmp(cl, k)) {
+    strcpy(cl, k);
+    aaText(sc, 28, 208, AA_26, sCol, COL_CARD, -1, 186);
+    aaText(dt, 214, 174, AA_16, COL_SUB, COL_CARD, 1, 80);
+  }
+}
+
+// ------------------------------------------------------------------ KUESIONER UCLA-3 (overlay)
+static const char* Q_TXT[3] = {
+  "Seberapa sering Anda merasa kurang teman?",
+  "Seberapa sering Anda merasa tersisih?",
+  "Seberapa sering Anda merasa terasing dari orang lain?"};
+static const char* Q_ANS[3] = {"Hampir tidak pernah", "Kadang-kadang", "Sering"};
+static const Rc Q_R[3] = {{14, 146, 212, 38}, {14, 190, 212, 38}, {14, 234, 212, 38}};
+static const Rc Q_LATER = {0, 0, 96, 40};
+// Teks rata tengah dengan pindah baris per kata; kembalikan jumlah baris.
+static int aaWrap(const char* s, int cx, int base, int lh, int maxW, const AAFont& f, uint16_t fg, uint16_t bg) {
+  char line[64] = "", test[64]; int n = 0; const char* p = s;
+  while (*p) {
+    const char* e = p; while (*e && *e != ' ') e++;
+    snprintf(test, sizeof test, "%s%s%.*s", line, line[0] ? " " : "", (int)(e - p), p);
+    if (line[0] && aaWidth(f, test) > maxW) { aaText(line, cx, base + n++ * lh, f, fg, bg); snprintf(line, sizeof line, "%.*s", (int)(e - p), p); }
+    else strcpy(line, test);
+    p = *e ? e + 1 : e;
+  }
+  if (line[0]) aaText(line, cx, base + n++ * lh, f, fg, bg);
+  return n;
+}
+static void startQuiz() { qIdx = 0; memset(qAns, 0, sizeof qAns); ov = OV_NONE; setOverlay(OV_QUIZ); hapticSet(H_ONESHOT_OK); }
+static void drawQuiz() {
+  gfx->fillScreen(COL_BG);
+  aaText("Nanti", 18, 28, AA_16, COL_SUB, COL_BG, -1);
+  char b[8]; snprintf(b, sizeof b, "%d/3", qIdx + 1);
+  aaText(b, 222, 28, AA_16, COL_SUB, COL_BG, 1);
+  aaText("Seminggu terakhir,", 120, 58, AA_16, COL_BLUE, COL_BG);
+  aaWrap(Q_TXT[qIdx], 120, 86, 24, 220, AA_20, COL_TXT, COL_BG);
+  for (int i = 0; i < 3; i++) pill(Q_R[i], Q_ANS[i], COL_CARD2, COL_TXT, COL_BG, aaFit(Q_ANS[i], 196, AA_20, AA_16));
+}
+static void quizAnswer(int v) {
+  qAns[qIdx++] = v;
+  if (qIdx < 3) { fullRedraw = true; return; }
+  time_t now = time(nullptr);
+  lonScore = qAns[0] + qAns[1] + qAns[2]; lonAt = now; lonSnooze = 0;
+  bool nvsOk = prefs.putChar("lon", lonScore) && prefs.putLong64("lonT", (int64_t)now) &&
+               prefs.putUChar("lq", qAns[0] | qAns[1] << 2 | qAns[2] << 4);
+  bool fsOk = lonelySave(now, lonScore, qAns);
+  if (!nvsOk) Serial.println("[SEPI] GAGAL simpan ke NVS");
+  lonFlushNow = true;
+  char v2[48]; snprintf(v2, sizeof v2, "%d/9 q=%d,%d,%d %s", lonScore, qAns[0], qAns[1], qAns[2], lonScore >= LONELY_CUTOFF ? "lonely" : "not_lonely");
+  queueEvent("loneliness_ucla3", v2);
+  char sub[20]; snprintf(sub, sizeof sub, "Skor %d/9", lonScore);
+  if (nvsOk || fsOk) toast("Terima kasih", lonScore >= LONELY_CUTOFF ? COL_ORANGE : COL_AGREEN, -1, sub);
+  else toast("Gagal simpan", COL_ARED, -1, sub);
+}
+
 static void drawAlarm(bool flash) {
   time_t now = time(nullptr); struct tm lt; localtime_r(&now, &lt);
   int ph = alarmPhase(now);
@@ -1282,6 +1455,13 @@ static void secondTick() {
     if (ov < OV_PROX) { setOverlay(OV_PROX); hapticSet(H_ONESHOT_PROX); }
   }
 
+  // --- Skala kesepian: tawarkan tiap LONELY_EVERY_DAYS hari, jam 09-20, saat tidak ada alarm ---
+  if (timeValid() && ov == OV_NONE && !activeDose && ms - bootMs > 60000 && now >= lonSnooze &&
+      (!lonAt || now - lonAt >= LONELY_EVERY_DAYS * 86400L)) {
+    struct tm lt; localtime_r(&now, &lt);
+    if (lt.tm_hour >= 9 && lt.tm_hour < 20) { lonSnooze = now + 3 * 3600; startQuiz(); }
+  }
+
   // --- Overlay auto-dismiss ---
   if (ov == OV_TAKEN && ms - ovSince > 20000) clearOverlay();
   if (ov == OV_TOAST && ms - ovSince > 3500) clearOverlay();
@@ -1312,32 +1492,38 @@ static void secondTick() {
     if (ms - lastNet > 30000) {
       lastNet = ms;
       if (WiFi.status() != WL_CONNECTED) WiFi.begin(WIFI_SSID, WIFI_PASS);
-      else { syncQueue(); }
+      else { syncQueue(); lonelyFlush(); }
     }
     if (WiFi.status() == WL_CONNECTED && ms - lastStat > 300000) {
       lastStat = ms;
-      char ts[32], tk[32] = "", nx[32] = ""; isoNow(ts, 32);
+      char ts[32], tk[32] = "", nx[32] = "", lo[32] = ""; isoNow(ts, 32);
+      if (lonAt) isoNow(lo, 32, lonAt);
       if (lastTaken) isoNow(tk, 32, lastTaken);
       if (nextDose) isoNow(nx, 32, nextDose);
-      char js[800];
+      char js[1100];
       snprintf(js, sizeof js,
         "{\"patient_id\":\"%s\",\"device_type\":\"smartwatch\",\"timestamp\":\"%s\","
         "\"medication_status\":{\"current_day\":%d,\"total_days\":%u,\"next_schedule\":\"%s\",\"is_taken_today\":%s,\"taken_timestamp\":\"%s\"},"
         "\"proximity_alert\":{\"box_in_range\":%s,\"rssi_signal\":%d,\"manual_carry_override\":%s},"
         "\"biometrics\":{\"heart_rate_bpm\":%d,\"spo2_percentage\":%d,\"body_temp_celsius\":%.1f},"
         "\"battery\":{\"percent\":%d,\"charging\":%s},\"activity\":{\"steps\":%u,\"distance_m\":%.0f,\"calories_kcal\":%.0f},"
+        "\"mental\":{\"eda_microsiemens\":%.2f,\"scr_per_min\":%.1f,\"stress_level\":\"%s\",\"loneliness_ucla3\":%d,\"loneliness_timestamp\":\"%s\"},"
         "\"quick_symptom_report\":\"none\"}",
         PATIENT_ID, ts, currentDay(now), totalDays, nx, (lastTaken && sameDay(lastTaken, now)) ? "true" : "false", tk,
-        boxInRange() ? "true" : "false", boxRssi, carryFor ? "true" : "false", hr, spo2, tempC, battery::percent(), battery::isCharging() ? "true" : "false", (unsigned)steps, distM(), kcalNow());
+        boxInRange() ? "true" : "false", boxRssi, carryFor ? "true" : "false", hr, spo2, tempC, battery::percent(), battery::isCharging() ? "true" : "false", (unsigned)steps, distM(), kcalNow(),
+        edaUs, (float)eda::d.scrPerMin, eda::code(stressLvl), lonScore, lo);
       httpPost("/status", js);
     }
   }
+  if (lonFlushNow && WiFi.status() == WL_CONNECTED) { lonFlushNow = false; lonelyFlush(); }
   static uint32_t lastFb = 0;
-  if (FIREBASE_URL[0] && WiFi.status() == WL_CONNECTED && ms - lastFb > 20000) {
+  static time_t lonPushed = -1;
+  if (FIREBASE_URL[0] && WiFi.status() == WL_CONNECTED && (ms - lastFb > 20000 || lonPushed != lonAt)) {
+    lonPushed = lonAt;
     lastFb = ms;
-    char js[200];
-    snprintf(js, sizeof js, "{\"hr\":%d,\"spo2\":%d,\"temp\":%.1f,\"bat\":%d,\"steps\":%u,\"ts\":%ld}",
-             hr, spo2, tempC, battery::percent(), (unsigned)steps, (long)now);
+    char js[280];
+    snprintf(js, sizeof js, "{\"hr\":%d,\"spo2\":%d,\"temp\":%.1f,\"bat\":%d,\"steps\":%u,\"eda\":%.2f,\"stress\":%d,\"lonely\":%d,\"lonely_ts\":%ld,\"ts\":%ld}",
+             hr, spo2, tempC, battery::percent(), (unsigned)steps, edaUs, stressLvl, lonScore, (long)lonAt, (long)now);
     fbPutWatch(js);
   }
   static bool ntpSet = false;
@@ -1347,6 +1533,7 @@ static void secondTick() {
   bool needAwake = (ov == OV_ALARM || ov == OV_DANGER || ov == OV_SOS);
   if (needAwake) lastTouchMs = ms;
   uint32_t idle = ms - lastTouchMs;
+  if (screenOn && idle > SCREEN_OFF_MS && ov == OV_QUIZ) clearOverlay();       // tidak dijawab -> ditawarkan lagi 3 jam lagi
   if (screenOn && idle > SCREEN_OFF_MS) { screenOn = false; ledcWrite(PIN_LCD_BL, 0); gfx->displayOff(); setCpuFrequencyMhz(80); }
   else if (screenOn && !screenDim && idle > SCREEN_DIM_MS) { screenDim = true; ledcWrite(PIN_LCD_BL, BRIGHT_DIM); }
 }
@@ -1375,6 +1562,11 @@ static void onTap(int x, int y) {
     case OV_DANGER: if (hit(DG_OK, x, y)) clearOverlay(); return;
     case OV_TOAST: if (millis() - ovSince < 600) return; clearOverlay(); return;
     case OV_TAKEN: clearOverlay(); return;
+    case OV_QUIZ:
+      if (millis() - ovSince < 500) return;                       // cegah ketukan tak sengaja saat muncul
+      if (hit(Q_LATER, x, y)) { lonSnooze = time(nullptr) + 3 * 3600; queueEvent("loneliness_ucla3", "postponed"); clearOverlay(); return; }
+      for (int i = 0; i < 3; i++) if (hit(Q_R[i], x, y)) { quizAnswer(i + 1); return; }
+      return;
     default: break;
   }
   if (page == 1) {
@@ -1387,6 +1579,9 @@ static void onTap(int x, int y) {
     if (x < 116 && y > 150) vitalTap = true;
   } else if (page == 2) {
     if (hit(SOS_R, x, y)) { setOverlay(OV_SOS); hapticSet(H_ONESHOT_PROX); }
+  } else if (page == 3) {
+    if (hit(LON_BTN, x, y)) startQuiz();
+    else if (y > 44 && y < 146) eda::d.reqNow = true;
   }
 }
 static void handleTouch() {
@@ -1397,7 +1592,7 @@ static void handleTouch() {
   if (wasOff && ov == OV_NONE) return;       // sentuhan pertama hanya membangunkan layar
   hapticSet(H_ONESHOT_TAP);
   if (ov != OV_NONE) { if (e.g == G_TAP) onTap(e.x, e.y); return; }
-  if (e.g == G_LEFT && page < 2) { page++; fullRedraw = true; }
+  if (e.g == G_LEFT && page < NPAGE - 1) { page++; fullRedraw = true; }
   else if (e.g == G_RIGHT && page > 0) { page--; fullRedraw = true; }
   else if (e.g == G_TAP) onTap(e.x, e.y);
 }
@@ -1408,7 +1603,7 @@ static void handleButton() {
   if (!v && prev && millis() - t > 250) {
     t = millis();
     bool wasOff = !screenOn || screenDim; wakeScreen();
-    if (!wasOff) { if (ov != OV_NONE) clearOverlay(); else { page = (page + 1) % 3; fullRedraw = true; } }
+    if (!wasOff) { if (ov != OV_NONE) clearOverlay(); else { page = (page + 1) % NPAGE; fullRedraw = true; } }
   }
   prev = v;
 }
@@ -1478,6 +1673,12 @@ static void handleSerial() {
     if (c.indexOf("reset") > 0) { battery::calibrateReset(); Serial.println("batcal: bawaan"); }
     else { float v = c.substring(6).toFloat(); Serial.println(battery::calibrate(v) ? "batcal ok" : "batcal gagal (dicas / nilai aneh)"); }
   } else if (c == "ukur") { vit::d.reqNow = true;
+  } else if (c == "eda") { eda::d.reqNow = true; Serial.printf("eda ada=%d ukur=%d kontak=%d adc10=%u uS=%.2f scl=%.2f scr/mnt=%.1f stres=%s\n", eda::d.has, eda::d.measuring, eda::d.contact, (unsigned)eda::d.adc, (float)eda::d.us, (float)eda::d.scl, (float)eda::d.scrPerMin, eda::label(eda::d.stress));
+  } else if (c == "sepi") { startQuiz();
+  } else if (c == "sepi log") {
+    Serial.printf("NVS: skor=%d waktu=%ld jawaban=0x%02X | tertunda kirim: %d\n", lonScore, (long)lonAt, prefs.getUChar("lq", 0), lonelyPending());
+    File f = LittleFS.open("/lonely_hist.jsonl", FILE_READ);
+    if (f) { while (f.available()) Serial.println(f.readStringUntil('\n')); f.close(); } else Serial.println("(riwayat kosong)");
   } else if (c == "imu") { Serial.printf("IMU addr=0x%02X accel=%.2f g gyro=%.1f dps langkah=%u\n", imuAddr, imuMag, imuGyro, (unsigned)steps);
   } else if (c.startsWith("steps ")) { steps = c.substring(6).toInt(); activitySave();
   } else if (c.startsWith("profile ")) {
@@ -1492,85 +1693,97 @@ static void handleSerial() {
   fullRedraw = true;
 }
 
-// ---- splash sinematik: frame hasil render Blender di partisi 'assets' + tulisan animasi ----
-static float easeOutF(float x) { x = x < 0 ? 0 : (x > 1 ? 1 : x); return 1 - (1 - x) * (1 - x) * (1 - x); }
-static float easeBackF(float x) { x = x < 0 ? 0 : (x > 1 ? 1 : x); float c1 = 1.70158f, c3 = c1 + 1; return 1 + c3 * powf(x - 1, 3) + c1 * powf(x - 1, 2); }
+// ---- splash: logo ARTA-C dirakit per lapisan, sama dengan splash Layar CYD (ui.cpp build_boot)
+//      aset: splash_logo.h, dibuat ui3d/buat_splash_watch.py. Dirender ke kanvas lalu dikirim utuh per frame.
 static float clamp01f(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
-
-static bool splashFlash() {
-  const esp_partition_t* p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, "assets");
-  if (!p) return false;
-  uint32_t hdr[4];
-  if (esp_partition_read(p, 0, hdr, sizeof hdr) != ESP_OK || hdr[0] != 0x4C505341 || hdr[1] != SW || hdr[2] != SH || hdr[3] == 0) return false;
-  int n = hdr[3];
+static float eOut(float t)    { t = clamp01f(t); return 1 - (1 - t) * (1 - t) * (1 - t); }
+static float eInOut(float t)  { t = clamp01f(t); return t < .5f ? 4 * t * t * t : 1 - powf(-2 * t + 2, 3) / 2; }
+static float eOver(float t)   { t = clamp01f(t); float c1 = 1.70158f, c3 = c1 + 1; return 1 + c3 * powf(t - 1, 3) + c1 * powf(t - 1, 2); }
+static float eBounce(float t) {
+  t = clamp01f(t); const float n = 7.5625f, d = 2.75f;
+  if (t < 1 / d) return n * t * t;
+  if (t < 2 / d) { t -= 1.5f / d; return n * t * t + .75f; }
+  if (t < 2.5f / d) { t -= 2.25f / d; return n * t * t + .9375f; }
+  t -= 2.625f / d; return n * t * t + .984375f;
+}
+static inline uint16_t blend565(uint16_t d, uint16_t s, uint8_t a) {
+  uint32_t dr = d >> 11, dg = (d >> 5) & 63, db = d & 31, sr = s >> 11, sg = (s >> 5) & 63, sb = s & 31;
+  dr += ((sr - dr) * a) >> 8; dg += ((sg - dg) * a) >> 8; db += ((sb - db) * a) >> 8;
+  return (uint16_t)((dr << 11) | (dg << 5) | db);
+}
+// gambar satu lapisan: opa 0-255, zoom (1 = ukuran asli, dari tengah lapisan), dy geser vertikal
+static void splLayer(uint16_t* fb, const SplLayer& L, int opa, float zoom, int dy) {
+  if (opa <= 0 || zoom <= 0.02f) return;
+  float cx = L.x + L.w / 2.0f, cy = L.y + dy + L.h / 2.0f;
+  int x0 = (int)floorf(cx - L.w * zoom / 2), x1 = (int)ceilf(cx + L.w * zoom / 2);
+  int y0 = (int)floorf(cy - L.h * zoom / 2), y1 = (int)ceilf(cy + L.h * zoom / 2);
+  if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > SPL_W) x1 = SPL_W; if (y1 > SPL_H) y1 = SPL_H;
+  float inv = 1.0f / zoom;
+  for (int y = y0; y < y1; y++) {
+    int sy = (int)((y + .5f - cy) * inv + L.h / 2.0f); if (sy < 0 || sy >= L.h) continue;
+    const uint16_t* cr = L.c + sy * L.w; const uint8_t* ar = L.a + sy * L.w; uint16_t* row = fb + y * SPL_W;
+    for (int x = x0; x < x1; x++) {
+      int sx = (int)((x + .5f - cx) * inv + L.w / 2.0f); if (sx < 0 || sx >= L.w) continue;
+      uint32_t a = (uint32_t)ar[sx] * opa / 255; if (!a) continue;
+      row[x] = a >= 250 ? cr[sx] : blend565(row[x], cr[sx], a);
+    }
+  }
+}
+static bool splashLogo() {
   Arduino_Canvas* cv = new Arduino_Canvas(SW, SH, gfx, 0, 0);
   if (!cv->begin(GFX_SKIP_OUTPUT_BEGIN)) { delete cv; return false; }
   uint16_t* fb = cv->getFramebuffer();
   if (!fb) { delete cv; return false; }
-  const size_t fsz = (size_t)SW * SH * 2;
-  const float FPS = 15.0f, TOTAL = 3.6f;
+  const uint32_t TOTAL = 5400, FADE = 350;                   // CYD: beranda muncul di 5,6 dtk
   uint32_t t0 = millis();
-  int lastF = -1;
-  while (true) {
-    float tb = (millis() - t0) / 1000.0f;
-    if (tb > TOTAL) break;
-    int f = (int)(tb * FPS); if (f >= n) f = n - 1;
-    esp_partition_read(p, 16 + (size_t)f * fsz, fb, fsz);
-    lastF = f;
-    ledcWrite(PIN_LCD_BL, (int)(BRIGHT_NORM * clamp01f(tb / 0.5f)));          // lampu menyala bersama splash
-    float ga = 1.0f - clamp01f((tb - (TOTAL - 0.4f)) / 0.4f);                 // memudar di akhir
-    // kata "ARTA-C": huruf naik satu per satu sementara jarak huruf merapat
-    const char* word = "ARTA-C";
-    float tr = 7 * (1 - easeOutF((tb - 1.0f) / 1.1f)) + 2;
-    int wd[6], total = 0;
-    cv->setFont(&FreeSerifBold24pt7b); cv->setTextSize(1);
-    for (int i = 0; i < 6; i++) { char s2[2] = {word[i], 0}; int16_t x1, y1; uint16_t w, h; cv->getTextBounds(s2, 0, 0, &x1, &y1, &w, &h); wd[i] = w + x1 + 2; total += wd[i]; }
-    total += (int)(tr * 5);
-    int x = (SW - total) / 2;
-    for (int i = 0; i < 6; i++) {
-      char s2[2] = {word[i], 0};
-      float e = easeBackF((tb - (1.0f + i * 0.07f)) / 0.45f);
-      float a = clamp01f((tb - (1.0f + i * 0.07f)) / 0.3f) * ga;
-      cv->setTextColor(fadeC(i >= 4 ? 170 : 60, i >= 4 ? 215 : 150, 255, (int)(255 * a)));
-      cv->setCursor(x, 224 + (int)((1 - e) * 14)); cv->print(s2);
-      x += wd[i] + (int)tr;
+  for (;;) {
+    uint32_t t = millis() - t0;
+    if (t > TOTAL) break;
+    memcpy(fb, spl_bg, sizeof spl_bg);
+    // lapisan logo: (lapisan, mulai ms, lama ms, zoom awal /256, dy awal)  = layer() di ui.cpp
+    struct { uint8_t i; uint16_t d, ms; uint16_t z0; int8_t dy; } A[] = {
+      {SPL_SHIELD, 0, 400, 190, 0}, {SPL_LUNGS, 250, 400, 140, 0},
+      {SPL_PILL_T, 650, 250, 0, -34}, {SPL_PILL_B, 650, 250, 0, 34},          // dua belahan kapsul menyatu
+      {SPL_DOT, 1050, 300, 60, 0}, {SPL_ARC1, 1200, 300, 0, 0}, {SPL_ARC2, 1350, 300, 0, 0}};
+    for (auto& a : A) {
+      if (t < a.d) continue;
+      float u = (float)(t - a.d);
+      int opa = (int)(255 * eOut(u / a.ms));
+      float z = a.z0 ? (a.z0 + (256 - a.z0) * eOver(u / (a.ms + 250))) / 256.0f : 1.0f;
+      int dy = a.dy ? (int)(a.dy * (1 - eBounce(u / (a.ms + 350)))) : 0;
+      if (a.i == SPL_ARC1 || a.i == SPL_ARC2) {                               // sinyal berdenyut terus
+        uint32_t ps = a.i == SPL_ARC1 ? 1700 : 1950;
+        if (t >= ps) { float ph = fmodf((t - ps) / 800.0f, 2.0f); float k = eInOut(ph < 1 ? ph : 2 - ph); opa = (int)(255 - 185 * k); }
+      }
+      splLayer(fb, SPL[a.i], opa, z, (int)(dy * 1.1f));
     }
-    float la = easeOutF((tb - 1.8f) / 0.5f);
-    int lw = (int)(70 * la);
-    if (lw > 0) { cv->drawFastHLine(120 - lw, 234, lw * 2, fadeC(60, 150, 255, (int)(230 * ga))); cv->fillCircle(120, 234, 3, fadeC(250, 246, 232, (int)(255 * ga * la))); }
-    cv->setFont(&FreeSansBold12pt7b);
-    const char* tag = "Teman Minum Obat";
-    int16_t x1, y1; uint16_t w, h; cv->getTextBounds(tag, 0, 0, &x1, &y1, &w, &h);
-    cv->setTextColor(fadeC(250, 246, 232, (int)(255 * clamp01f((tb - 1.9f) / 0.5f) * ga)));
-    cv->setCursor((SW - (int)w) / 2 - x1, 256); cv->print(tag);
+    for (int i = 0; i < 6; i++) {                                             // huruf muncul berurutan dari bawah
+      uint32_t d = 1500 + i * 110; if (t < d) continue;
+      float u = (float)(t - d);
+      splLayer(fb, SPL[SPL_CH_A1 + i], (int)(255 * eOut(u / 300)), 1.0f, (int)(11 * (1 - eOut(u / 400))));
+    }
+    if (t >= 2300) splLayer(fb, SPL[SPL_SUB], (int)(255 * eOut((t - 2300) / 400.0f)), 1.0f, 0);
+    {                                                                         // bilah progres
+      cv->fillRoundRect(SPL_BAR_X, SPL_BAR_Y, SPL_BAR_W, SPL_BAR_H, 3, C565(52, 78, 150));
+      int bw = t >= 2300 ? (int)(SPL_BAR_W * eInOut((t - 2300) / 2600.0f)) : 0;
+      if (bw >= 4) cv->fillRoundRect(SPL_BAR_X, SPL_BAR_Y, bw, SPL_BAR_H, 3, C565(95, 162, 255));
+    }
+    if (t >= 2500) splLayer(fb, SPL[SPL_CONN], (int)(255 * eOut((t - 2500) / 400.0f)), 1.0f, 0);
+    // lampu: naik di awal, redup di akhir (transisi halus ke jam berlatar hitam)
+    float bl = t < 300 ? t / 300.0f : (t > TOTAL - FADE ? (TOTAL - t) / (float)FADE : 1.0f);
+    ledcWrite(PIN_LCD_BL, (int)(BRIGHT_NORM * clamp01f(bl)));
     cv->flush();
   }
   delete cv;
-  (void)lastF;
   gfx->fillScreen(COL_BG);
   return true;
 }
 
-// ---- animasi pembuka cadangan (bila aset belum di-flash) ----
+// ---- cadangan bila memori kanvas tidak cukup: gambar akhir splash tanpa animasi
 static void splash() {
-  const int cx = 120, cy = 104;
-  gfx->fillScreen(COL_BG);
-  for (int a = 6; a <= 360; a += 6) {                                  // cincin emas menyapu
-    arcBand(gfx, cx, cy, 70, 76, a - 6, a, COL_GOLD);
-    arcBand(gfx, cx, cy, 60, 63, 360 - a, 366 - a > 360 ? 360 : 366 - a, COL_GOLD_D);
-    if (a < 360) arcBand(gfx, cx, cy, 68, 78, a, a + 6, COL_IVORY); // kilau di ujung
-    delay(12);
-  }
-  for (int w = 44; w <= 84; w += 4) {                                  // kapsul obat membesar
-    gfx->fillRect(cx - 46, cy - 22, 92, 44, COL_BG);
-    drawCapsule(cx, cy, w, 36, COL_GOLD, COL_IVORY);
-    delay(22);
-  }
-  for (int t = 0; t <= 255; t += 15) { txt("Arta-C", 120, 214, &FreeSerifBold24pt7b, fadeC(60, 150, 255, t)); delay(30); }
-  for (int l = 14; l <= 84; l += 7) { ornamentW(230, l, COL_GOLD); delay(18); }
-  for (int t = 0; t <= 255; t += 15) { txt("Teman Minum Obat", 120, 258, &FreeSansBold12pt7b, fadeC(250, 246, 232, t)); delay(25); }
-  drawRing(COL_GOLD, COL_GOLD_D);
-  delay(700);
+  gfx->draw16bitRGBBitmap(0, 0, (uint16_t*)spl_bg, SW, SH);
+  ledcWrite(PIN_LCD_BL, BRIGHT_NORM);
+  delay(1500);
 }
 
 // ============================================================================
@@ -1605,13 +1818,14 @@ void setup() {
   if (!startDay) { startDay = now; prefs.putLong64("start", (int64_t)startDay); }
 
   ledcWrite(PIN_LCD_BL, 0);
-  if (!splashFlash()) { ledcWrite(PIN_LCD_BL, BRIGHT_NORM); splash(); }
+  if (!splashLogo()) splash();
   ledcWrite(PIN_LCD_BL, BRIGHT_NORM);
 
   battery::begin();
   tpInit();
   imuInit();
   vit::begin();
+  eda::begin();
   bleInit();
   if (WIFI_SSID[0]) { WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID, WIFI_PASS); }
   lastTouchMs = millis();
@@ -1631,6 +1845,7 @@ void loop() {
   bleKeepScanning();
   imuTick();
   vit::d.stay = (page == 2 && screenOn && ov == OV_NONE);
+  eda::d.stay = (page == 3 && screenOn && ov == OV_NONE);
   { static uint32_t batT = 0; if (ms - batT > 500) { batT = ms; battery::update(); } }
 
   if (boxEvent) { boxEvent = false; onBoxOpened(); }
@@ -1648,7 +1863,8 @@ void loop() {
     if (redraw) { if (lastOv == OV_NONE && lastPage == page && !fullRedraw) {} }
     if (page == 0) drawMain(redraw);
     else if (page == 1) { if (redraw) drawSymptoms(); }
-    else drawVitals(redraw);
+    else if (page == 2) drawVitals(redraw);
+    else drawFeel(redraw);
   } else {
     bool urgent = (ov == OV_DANGER) || (ov == OV_ALARM && activeDose && alarmPhase(time(nullptr)) > 0);
     bool tick = (ms - lastOvDraw > (ov == OV_ALARM ? 1000 : 60000)) || (urgent && flash != lastFlash);
@@ -1661,6 +1877,7 @@ void loop() {
         case OV_PROX:   drawProx(); break;
         case OV_SOS:    drawSos(SOS_COUNTDOWN_S - (int)((ms - ovSince) / 1000)); break;
         case OV_TOAST:  drawToast(); break;
+        case OV_QUIZ:   drawQuiz(); break;
         default: break;
       }
     }

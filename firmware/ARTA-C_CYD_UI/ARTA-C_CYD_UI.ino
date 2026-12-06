@@ -7,10 +7,11 @@
   Pin CYD sudah ditulis di sini, jadi User_Setup TFT_eSPI global tidak perlu diubah.
 
   DEMO_MODE 1 : layar berganti otomatis (alur satu jadwal) - untuk presentasi/video.
-  DEMO_MODE 0 : interaktif - geser kiri/kanan untuk pindah layar. Logika asli: panggil ui_show()/ui_state() dari logika jadwal, servo, PPG (lihat dokumen teknis bab 6).
+  DEMO_MODE 0 : interaktif - geser kiri di Beranda = Menu, geser kanan (kiri -> kanan) = kembali. Logika asli: panggil ui_show()/ui_state() dari logika jadwal, servo, PPG (lihat dokumen teknis bab 6).
 */
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
+#include <Preferences.h>
 #include <lvgl.h>
 #include "ui.h"
 #include "link.h"
@@ -80,7 +81,9 @@ static uint16_t xpt_read(uint8_t cmd) {
 //  - geseran 4 arah: sumbu dominan > SWIPE_MIN piksel (toleran, tidak perlu lurus sempurna)
 #define TOUCH_DEBUG 0   // 1 = cetak koordinat sentuh ke Serial (115200)
 #define SWIPE_MIN 40
-#define RELEASE_MS 60
+#define RELEASE_MS 100
+#define GERAK_MAX 18    // jari bergeser lebih dari ini = bukan ketukan
+volatile int16_t touch_dbg[8];   // geseran terakhir: awal x, y, akhir x, y (layar) + awal & akhir mentah (tampil di /status)
 static void touch_cb(lv_indev_drv_t *, lv_indev_data_t *data) {
   static bool down = false;
   static int sx = 0, sy = 0, lx = 0, ly = 0;
@@ -89,10 +92,13 @@ static void touch_cb(lv_indev_drv_t *, lv_indev_data_t *data) {
   if (digitalRead(T_IRQ) == LOW) {
     uint32_t ax = 0, ay = 0;
     for (int i = 0; i < 4; i++) { ax += xpt_read(0xD0); ay += xpt_read(0x90); }
-    lx = constrain(map(ax / 4, T_XMIN, T_XMAX, 0, 320), 0, 319);
-    ly = constrain(map(ay / 4, T_YMIN, T_YMAX, 0, 240), 0, 239);
+    // panel ini: kanal 0x90 = sumbu X layar (terbalik), kanal 0xD0 = sumbu Y layar. Diukur di alat.
+    lx = constrain(map(ay / 4, T_YMAX, T_YMIN, 0, 320), 0, 319);
+    ly = constrain(map(ax / 4, T_XMIN, T_XMAX, 0, 240), 0, 239);
     lastSeen = now;
-    if (!down) { down = true; sx = lx; sy = ly; ui_swiped = false; }
+    if (!down) { down = true; sx = lx; sy = ly; ui_swiped = false; touch_dbg[0] = lx; touch_dbg[1] = ly; touch_dbg[4] = ax / 4; touch_dbg[5] = ay / 4; }
+    else if (abs(lx - sx) > GERAK_MAX || abs(ly - sy) > GERAK_MAX) ui_swiped = true;   // sedang menggeser: batalkan klik
+    touch_dbg[2] = lx; touch_dbg[3] = ly; touch_dbg[6] = ax / 4; touch_dbg[7] = ay / 4;
   } else if (down && now - lastSeen > RELEASE_MS) {          // jari benar-benar lepas
     down = false;
     int dx = lx - sx, dy = ly - sy, ax = abs(dx), ay = abs(dy);
@@ -121,6 +127,28 @@ static uint32_t flow_t = 0;
 static void flow_go(ui_screen_t sc) { flow_at = sc; flow_t = millis(); ui_show(sc); }
 static void T(const char *en, const char *id) { ui_toast(ui_state()->lang_id ? id : en); }
 
+// tensi & gula darah isian pengguna, disimpan di NVS
+static Preferences vital;
+static void vital_muat() {
+  vital.begin("vital", false);
+  ui_state_t *s = ui_state();
+  s->bp_sys = vital.getInt("sys", 0); s->bp_dia = vital.getInt("dia", 0); s->glucose = vital.getInt("gula", 0);
+  vital.getString("tensiW", s->bp_time, sizeof s->bp_time);
+  vital.getString("gulaW", s->glu_time, sizeof s->glu_time);
+  s->lang_id = vital.getBool("indo", true);
+}
+static void vital_simpan() {
+  ui_state_t *s = ui_state();
+  struct tm t;
+  char w[12] = "";
+  if (jam_lokal(&t)) strftime(w, sizeof w, "%H:%M %d/%m", &t);
+  // ui.cpp mengosongkan waktu pada nilai yang baru diisi
+  if (s->bp_sys && !s->bp_time[0]) strlcpy(s->bp_time, w, sizeof s->bp_time);
+  if (s->glucose && !s->glu_time[0]) strlcpy(s->glu_time, w, sizeof s->glu_time);
+  vital.putInt("sys", s->bp_sys); vital.putInt("dia", s->bp_dia); vital.putInt("gula", s->glucose);
+  vital.putString("tensiW", s->bp_time); vital.putString("gulaW", s->glu_time);
+}
+
 static void on_action(ui_action_t a) {
   ui_state_t *s = ui_state();
   char b[56];
@@ -129,15 +157,17 @@ static void on_action(ui_action_t a) {
       s->face_progress = 0; s->disp_i = 1;
       if (s->blister_left <= 0) { T("Blister empty - refill first", "Blister habis - isi ulang dulu"); ui_show(UI_REFILL); break; }
 #if LINK_MODE
-      s->hr = 0; s->spo2 = 0;                                 // jangan tampilkan hasil pengukuran lama
-#endif
+      // langsung keluarkan obat; verifikasi minum dilakukan kamera setelah kaplet keluar
+      s->disp_i = 0; link_send("TAKE"); flow = true; flow_go(UI_DISPENSE); break;
+#else
       flow = true; flow_go(UI_FACE); break;
+#endif
     case UI_ACT_SNOOZE:
-      flow = false; s->minutes_to_dose += 5; s->alarm_left_s = 3552;
-      ui_show(UI_HOME); T("Snoozed for 5 minutes", "Ditunda 5 menit"); break;
+      flow = false;
+      ui_show(UI_HOME); T("Reminder again in 5 minutes", "Diingatkan lagi 5 menit"); break;
     case UI_ACT_HOME: flow = false; ui_show(UI_HOME); break;
     case UI_ACT_CANCEL: flow = false; ui_show(UI_HOME); T("Cancelled", "Dibatalkan"); break;
-    case UI_ACT_LANGUAGE: s->lang_id = !s->lang_id; ui_show(UI_SETTINGS); T("Language: English", "Bahasa: Indonesia"); break;
+    case UI_ACT_LANGUAGE: s->lang_id = !s->lang_id; vital.putBool("indo", s->lang_id); ui_show(UI_SETTINGS); T("Language: English", "Bahasa: Indonesia"); break;
     case UI_ACT_REFILL_START:
 #if LINK_MODE
       link_send("RESET"); ui_show(UI_HOME); break;
@@ -152,13 +182,14 @@ static void on_action(ui_action_t a) {
       s->autonomous = !s->autonomous; ui_show(UI_SETTINGS);
 #endif
       break;
+    case UI_ACT_SAVE_VITAL: vital_simpan(); break;
     case UI_ACT_CALL_PMO: T("Calling PMO...", "Menghubungi PMO..."); break;
     case UI_ACT_CALIBRATE: T("Calibration started...", "Kalibrasi dimulai..."); break;
     case UI_ACT_ENROLL_FACE:
       flow = false; s->face_progress = 0; ui_show(UI_FACE); T("Face the camera to enroll", "Hadapkan wajah ke kamera"); break;
     case UI_ACT_WIFI: snprintf(b, sizeof b, "Wi-Fi: %s", s->wifi); ui_toast(b); break;
     case UI_ACT_DEVICE_ID: snprintf(b, sizeof b, "ID: %s", s->device_id); ui_toast(b); break;
-    case UI_ACT_OPEN_ALARM: flow = false; s->alarm_left_s = 3552; ui_show(UI_ALARM); break;
+    case UI_ACT_OPEN_ALARM: flow = false; ui_show(UI_ALARM); break;
     case UI_ACT_OPEN_REFILL:
       flow = false;
 #if LINK_MODE
@@ -240,6 +271,7 @@ void setup() {
   lv_indev_drv_register(&id);
 
   ui_init();
+  vital_muat();
   ui_set_action_cb(on_action);
 #if LINK_MODE
   link_init();
@@ -286,6 +318,7 @@ void loop() {
     float beat = fmodf(ph, 6.2832f);
     int v = 45 + (int)(10 * sinf(ph * 0.5f));
     if (beat < 0.5f) v += (int)(50 * sinf(beat * 6.2832f));
+    if (LINK_MODE && !s->finger) v = 50;                     // tanpa jari: garis datar
     ui_ppg_push(constrain(v, 0, 100));
     if (ui_current() == UI_FACE && s->face_progress < 100) { s->face_progress++; ui_refresh(); }
     if (!LINK_MODE && ui_current() == UI_DISPENSE && s->disp_i < s->disp_n) {

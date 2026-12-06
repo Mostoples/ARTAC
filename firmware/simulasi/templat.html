@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><title>Simulasi layar ARTA-C</title>
+<style>
+body{font:15px system-ui,sans-serif;background:#0d1424;color:#e8eeff;margin:0;padding:24px;display:flex;flex-direction:column;align-items:center;gap:14px}
+h1{font-size:18px;margin:0}
+#layar{width:640px;max-width:96vw;aspect-ratio:4/3;border-radius:12px;border:8px solid #222c44;cursor:grab;touch-action:none;user-select:none;-webkit-user-drag:none}
+#judul{font-weight:700}
+#peta{display:grid;grid-template-columns:repeat(2,auto);gap:4px 24px}
+button{font:inherit;background:#1b2742;color:inherit;border:1px solid #3a4a70;border-radius:8px;padding:6px 12px;cursor:pointer}
+.baris{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+small{color:#92a3c8}
+</style></head><body>
+<h1>Simulasi layar ARTA-C</h1>
+<small>Tarik layar ke kiri untuk Menu, ke kanan untuk kembali. Klik kartu untuk membukanya.</small>
+<img id="layar" alt="layar alat" draggable="false">
+<div id="judul"></div>
+<div id="peta"></div>
+<div class="baris"><small>Layar kejadian (muncul sendiri di alat):</small></div>
+<div class="baris" id="kejadian"></div>
+<small>Data pada gambar hanya contoh. Tombol + / - dan tombol lain di dalam layar tidak disimulasikan.</small>
+<script>
+const D = __DATA__;
+let now = 'beranda';
+const $ = id => document.getElementById(id);
+function show(n) {
+  now = n;
+  $('layar').src = D.img[n];
+  $('judul').textContent = D.judul[n];
+  $('peta').innerHTML = Object.entries(D.nav[n]).map(([a, t]) => `<div>Geser ${a} → <b>${t === n ? '(tetap)' : D.judul[t]}</b></div>`).join('');
+}
+const swipe = a => show(D.nav[now][a]);
+// area ketuk [x0, y0, x1, y1, tujuan] dalam piksel layar 320x240
+const TAP = {
+  beranda: [[10, 32, 180, 230, 'alarm'], [188, 100, 310, 162, 'isi_ulang']],
+  menu: [[10, 32, 310, 88, 'kesehatan'], [10, 94, 310, 150, 'isi_ulang'], [10, 156, 310, 212, 'pengaturan']],
+  kesehatan: [[112, 136, 208, 230, 'isi_tensi'], [214, 136, 310, 230, 'isi_gula']],
+  isi_tensi: [[12, 188, 308, 228, 'kesehatan']],
+  isi_gula: [[12, 188, 308, 228, 'kesehatan']]};
+function tap(e) {
+  const r = $('layar').getBoundingClientRect(), b = $('layar').clientLeft;
+  const x = (e.clientX - r.left - b) * 320 / $('layar').clientWidth, y = (e.clientY - r.top - b) * 240 / $('layar').clientHeight;
+  const t = (TAP[now] || []).find(a => x >= a[0] && y >= a[1] && x <= a[2] && y <= a[3]);
+  if (t) show(t[4]);
+}
+let start = null;
+$('layar').onpointerdown = e => { start = [e.clientX, e.clientY]; $('layar').setPointerCapture(e.pointerId); };
+$('layar').onpointerup = e => {
+  if (!start) return;
+  const dx = e.clientX - start[0], dy = e.clientY - start[1], ax = Math.abs(dx), ay = Math.abs(dy);
+  start = null;
+  if (Math.max(ax, ay) < 40) { tap(e); return; }
+  swipe(ax > ay ? (dx < 0 ? 'kiri' : 'kanan') : (dy < 0 ? 'atas' : 'bawah'));
+};
+addEventListener('keydown', e => {
+  const a = {ArrowLeft: 'kiri', ArrowRight: 'kanan', ArrowUp: 'atas', ArrowDown: 'bawah'}[e.key];
+  if (a) { e.preventDefault(); swipe(a); }
+});
+for (const n of ['alarm', 'wajah', 'ppg_alur', 'dispensing', 'selesai', 'terlewat']) {
+  const b = document.createElement('button');
+  b.textContent = D.judul[n];
+  b.onclick = () => show(n);
+  $('kejadian').append(b);
+}
+show('beranda');
+</script></body></html>

@@ -82,9 +82,16 @@ static void taskLink(void*) {
   }
 }
 
+static volatile uint16_t ujiMs = 0, ujiHz = 0;   // uji buzzer dari /buzz
+
 static void taskBuzzer(void*) {
   for (;;) {
-    if (bipAntre) {
+    if (ujiMs) {                                      // uji: nyala terus (hz 0) atau nada PWM (buzzer pasif)
+      uint16_t ms = ujiMs, hz = ujiHz; ujiMs = 0;
+      if (hz) { tone(PIN_BUZZER, hz); vTaskDelay(pdMS_TO_TICKS(ms)); noTone(PIN_BUZZER); pinMode(PIN_BUZZER, OUTPUT); }
+      else { digitalWrite(PIN_BUZZER, HIGH); vTaskDelay(pdMS_TO_TICKS(ms)); }
+      digitalWrite(PIN_BUZZER, LOW);
+    } else if (bipAntre) {
       bipAntre = bipAntre - 1;
       digitalWrite(PIN_BUZZER, HIGH); vTaskDelay(pdMS_TO_TICKS(150));
       digitalWrite(PIN_BUZZER, LOW);  vTaskDelay(pdMS_TO_TICKS(120));
@@ -386,6 +393,25 @@ static void otaTick() {
 }
 
 // ---------------------------------------------------------------- web uji
+// Uji buzzer via WiFi: http://arta-cam.local/buzz?ms=2000&hz=0   hz 0 = nyala terus (buzzer aktif),
+// hz 2000-4000 = nada PWM (buzzer pasif)
+static void handleBuzz() {
+  int ms = constrain(web.hasArg("ms") ? web.arg("ms").toInt() : 2000, 50, 5000);
+  int hz = constrain(web.hasArg("hz") ? web.arg("hz").toInt() : 0, 0, 10000);
+  ujiHz = hz; ujiMs = ms;
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "application/json", String("{\"ms\":") + ms + ",\"hz\":" + hz + ",\"pin\":" + PIN_BUZZER + "}");
+}
+
+// Uji buzzer via WiFi: http://arta-cam.local/bip?n=3  (1-10 bip)
+static void handleBip() {
+  int n = web.hasArg("n") ? web.arg("n").toInt() : 3;
+  n = constrain(n, 1, 10);
+  bipAntre = n;
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(200, "application/json", String("{\"bip\":") + n + "}");
+}
+
 static void handleCapture() {
   camera_fb_t* fb = grab(1);
   if (!fb) { web.send(500, "text/plain", "gagal"); return; }
@@ -424,7 +450,7 @@ void setup() {
   xTaskCreate(taskLink, "link", 4096, nullptr, 2, nullptr);
   xTaskCreate(taskBuzzer, "buzzer", 2048, nullptr, 2, nullptr);
   wifiUp();
-  web.on("/capture", handleCapture); web.on("/sensor", handleSensor); web.on("/i2c", handleI2c); web.begin();
+  web.on("/capture", handleCapture); web.on("/bip", handleBip); web.on("/buzz", handleBuzz); web.on("/sensor", handleSensor); web.on("/i2c", handleI2c); web.begin();
   Serial.println("Siap. Menunggu perintah dari layar.");
 }
 

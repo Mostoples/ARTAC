@@ -120,15 +120,24 @@ async function place() {
     if (!host) { host = document.createElement("div"); host.className = "auth-twin"; host.dataset.left = "19"; document.body.prepend(host); }
   } else if (!authOpen) document.querySelector(".auth-twin")?.remove();
   if (!host) { if (T) T.host = null; return; }
-  if (!host.querySelector("canvas") && !T) { const l = document.createElement("div"); l.className = "twin-load"; l.textContent = "Memuat model 3D…"; host.appendChild(l); }
-  try { await ensureTwin(); } catch (e) { console.warn("twin3d", e); return; }
-  host.querySelector(".twin-load")?.remove();
+  // satu spinner saja per wadah: place() terpanggil di setiap perubahan DOM, termasuk saat spinner ditambahkan
+  if (!T && !host.querySelector("canvas, .twin-load")) {
+    const l = document.createElement("div"); l.className = "twin-load"; l.setAttribute("role", "status");
+    l.innerHTML = '<span class="spinner" aria-hidden="true"></span><span class="sr-only">Memuat model 3D</span>';
+    host.appendChild(l);
+  }
+  try { await ensureTwin(); } catch (e) {
+    console.warn("twin3d", e); failed = true;                // jangan mencoba ulang di setiap perubahan DOM
+    document.querySelectorAll(".twin-load").forEach((l) => l.remove());
+    return;
+  }
+  host.querySelectorAll(".twin-load").forEach((l) => l.remove());
   if (T.renderer.domElement.parentNode !== host) host.prepend(T.renderer.domElement);
   T.host = host;
   applyData(host);
 }
 
-let pend = 0;
-new MutationObserver(() => { cancelAnimationFrame(pend); pend = requestAnimationFrame(place); })
+let pend = 0, failed = false;
+new MutationObserver(() => { if (failed) return; cancelAnimationFrame(pend); pend = requestAnimationFrame(place); })
   .observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
 place();

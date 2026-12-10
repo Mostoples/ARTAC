@@ -1,9 +1,9 @@
 /*
  *  ARTA-C - TES 1 SERVO (MG90S) DENGAN TOMBOL BOOT
  *  -----------------------------------------------------------------------
- *  - Saat menyala  : servo langsung ke 0 derajat.
- *  - Tekan BOOT    : servo berputar terus 0 -> 180 -> 0 derajat.
- *  - Tekan BOOT lagi : putaran berhenti, servo kembali ke 0 derajat.
+ *  - Saat menyala  : servo langsung ke 20 derajat.
+ *  - Tekan BOOT    : servo berputar terus 20 -> 160 -> 20 derajat.
+ *  - Tekan BOOT lagi : putaran berhenti, servo kembali ke 20 derajat.
  *
  *  Library : "ESP32Servo"
  *  Board   : ESP32C3 Dev Module (USB CDC On Boot: Enabled)
@@ -26,14 +26,17 @@ const int PIN_BOOT  = 0;
 const int SERVO_MIN_US = 500;
 const int SERVO_MAX_US = 2400;
 
+const int SUDUT_MIN = 20;                  // batas bawah putaran (derajat)
+const int SUDUT_MAX = 160;                 // batas atas putaran (derajat)
+
 const uint32_t JEDA_LANGKAH_MS = 12;        // jeda per derajat, besar = pelan
 const uint32_t DEBOUNCE_MS     = 30;
 
 Servo servo;
 
 bool berputar = false;
-int  sudut    = 0;
-int  arah     = 1;                          // +1 menuju 180, -1 menuju 0
+int  sudut    = SUDUT_MIN;
+int  arah     = 1;                          // +1 menuju SUDUT_MAX, -1 menuju SUDUT_MIN
 
 void tulisSudut(int deg) {
   servo.writeMicroseconds(map(deg, 0, 180, SERVO_MIN_US, SERVO_MAX_US));
@@ -63,11 +66,11 @@ void setup() {
   ESP32PWM::allocateTimer(0);
   servo.setPeriodHertz(50);
   servo.attach(PIN_SERVO, SERVO_MIN_US, SERVO_MAX_US);
-  tulisSudut(0);                            // langsung ke 0 derajat
+  tulisSudut(SUDUT_MIN);                    // langsung ke 20 derajat
 
   delay(1500);                              // beri waktu Serial USB tersambung
   Serial.println("\n=== TES SERVO ===");
-  Serial.println("Servo di 0 derajat. Tekan BOOT untuk mulai/berhenti.");
+  Serial.println("Servo di 20 derajat. Tekan BOOT untuk mulai/berhenti.");
 }
 
 void loop() {
@@ -77,11 +80,11 @@ void loop() {
     berputar = !berputar;
     if (berputar) {
       arah = 1;
-      Serial.println("Mulai berputar 0 <-> 180");
+      Serial.println("Mulai berputar 20 <-> 160");
     } else {
-      sudut = 0;
+      sudut = SUDUT_MIN;
       tulisSudut(sudut);
-      Serial.println("Berhenti, kembali ke 0 derajat");
+      Serial.println("Berhenti, kembali ke 20 derajat");
     }
   }
 
@@ -89,7 +92,7 @@ void loop() {
     langkahTerakhir = millis();
     sudut += arah;
     tulisSudut(sudut);
-    if (sudut >= 180) arah = -1;
-    if (sudut <= 0)   arah = 1;
+    if (sudut >= SUDUT_MAX) arah = -1;
+    if (sudut <= SUDUT_MIN) arah = 1;
   }
 }

@@ -17,6 +17,9 @@
 // Jadwal minum obat {jam, menit} WIB, dipakai dispenser di Layar (Smartwatch belum membacanya).
 #define ARTA_JADWAL             {7, 0}, {19, 0}
 #define ARTA_JENDELA_MENIT      30     // dosis jadwal hanya keluar sekali dalam jendela ini
+// Notifikasi HP (Web Push) lewat Supabase Edge Function "notify". Kosongkan URL untuk mematikan.
+#define ARTA_SUPABASE_URL       "https://<project>.supabase.co"
+#define ARTA_DEVICE_TOKEN       "<sama dengan secret DEVICE_TOKEN di Supabase>"
 // Nama kotak obat yang dipindai Smartwatch lewat BLE (belum diiklankan firmware layar/CAM).
 #define ARTA_BOX_BLE_NAME       "SmartMedBox"
 // Sambungan antar perangkat:

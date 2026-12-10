@@ -34,6 +34,7 @@ struct __attribute__((packed)) ArtaSensor {
   ArtaHeader h;
   float    suhu, lembap; // NAN = DHT22 belum terbaca
   int16_t  hr, spo2;     // -1 = belum ada nilai
+  int16_t  rmssd, sdnn, pnn50;   // HRV: ms, ms, % ; -1 = belum ada nilai
   uint8_t  jari;         // 1 = jari menempel di MAX30102
   uint8_t  kameraOk, maxOk;
   uint32_t watchId;      // sesi yang dilaporkan

@@ -9,6 +9,8 @@
 #include "arta_proto.h"
 #include "dispenser.h"
 #include "ui.h"
+#include "audio.h"
+#include "arta_config.h"
 
 #define POLL_MS 2000
 #define ROOM_PUSH_MS 15000
@@ -16,6 +18,17 @@
 #define CAM_FRESH_MS 5000
 #define WATCH_FRESH_MS 90000
 #define GMT_OFFSET (7 * 3600)    // WIB
+// pengingat jadwal (dokumen I2ASPO: alarm di jam jadwal, diulang lebih tegas di T+15, terlewat & PMO di T+30)
+#define ALARM_ULANG_MS 60000UL   // selama layar Alarm terbuka: suara + buzzer diulang tiap 1 menit
+#define TUNDA_MS       300000UL  // "Tunda 5'" / layar ditutup: Alarm muncul lagi setelah 5 menit
+#define TAHAP2_S       (15 * 60) // T+15: klip lebih tegas, buzzer 5x, push ke HP
+// Web Push lewat Supabase Edge Function "notify" (lihat ../EspCam/supabase/functions/notify). Kosong = mati.
+#ifndef ARTA_SUPABASE_URL
+#define ARTA_SUPABASE_URL ""
+#endif
+#ifndef ARTA_DEVICE_TOKEN
+#define ARTA_DEVICE_TOKEN ""
+#endif
 
 struct Watch { int hr = -1, spo2 = -1, bat = -1; long ts = 0; };
 
@@ -33,17 +46,30 @@ static volatile bool netPaused = false;
 // diagnosis (tanpa Serial): hasil permintaan Firebase terakhir, negatif = gagal tersambung
 static volatile int putCode = 0, getCode = 0, tlsErr = 0;
 static volatile uint32_t netLoop = 0;
+// antrean notifikasi HP (loop -> net task): kode peristiwa, lihat NOTIF_NAMA
+enum { NT_ALARM = 1, NT_ALARM15, NT_MISSED, NT_DONE };
+static const char *const NOTIF_NAMA[] = {"", "alarm", "alarm15", "missed", "done"};
+static volatile uint8_t notifQ[4]; static volatile uint8_t notifH = 0, notifN = 0;
+static volatile int notifCode = 0;
+static void notif_kirim(uint8_t ev) {
+  if (!ARTA_SUPABASE_URL[0]) return;
+  portENTER_CRITICAL(&mux);
+  if (notifN == 4) { notifH = (notifH + 1) % 4; notifN--; }
+  notifQ[(notifH + notifN) % 4] = ev; notifN++;
+  portEXIT_CRITICAL(&mux);
+}
 
 extern volatile int16_t touch_dbg[8];
 void link_diag(char *out, unsigned n) {
-  snprintf(out, n, "{\"put\":%d,\"get\":%d,\"tls\":%d,\"netLoop\":%u,\"heap\":%u,\"blok\":%u,\"paused\":%d,\"cam\":%d,\"jam\":%ld,\"uptime\":%u,\"geser\":[%d,%d,%d,%d],\"mentah\":[%d,%d,%d,%d]}",
-           putCode, getCode, tlsErr, (unsigned)netLoop, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+  snprintf(out, n, "{\"notif\":%d,\"put\":%d,\"get\":%d,\"tls\":%d,\"netLoop\":%u,\"heap\":%u,\"blok\":%u,\"paused\":%d,\"cam\":%d,\"jam\":%ld,\"uptime\":%u,\"geser\":[%d,%d,%d,%d],\"mentah\":[%d,%d,%d,%d]}",
+           notifCode, putCode, getCode, tlsErr, (unsigned)netLoop, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
            (int)netPaused, (int)link_cam_ok(), (long)time(nullptr), (unsigned)(millis() / 1000), touch_dbg[0], touch_dbg[1], touch_dbg[2], touch_dbg[3], touch_dbg[4], touch_dbg[5], touch_dbg[6], touch_dbg[7]);
 }
 
 void link_pause(bool p) { netPaused = p; }
 bool link_watch_ok(void) { return netWatchAt && millis() - netWatchAt < WATCH_FRESH_MS; }
 bool link_cam_ok(void) { return camAt && millis() - camAt < CAM_FRESH_MS; }
+bool link_jari(void) { portENTER_CRITICAL(&mux); bool j = cam.jari; portEXIT_CRITICAL(&mux); return link_cam_ok() && j; }
 char link_mode(void) { disp_status_t s; disp_status(&s); return s.mode; }
 bool link_dispensing(void) { disp_status_t s; disp_status(&s); return s.state == DS_KELUAR || s.state == DS_TUNGGU; }
 void link_send(const char *cmd) { disp_cmd(cmd); }
@@ -101,6 +127,21 @@ static void fbPut(HTTPClient &http, WiFiClientSecure &cli, const char *node, Jso
   http.end();
 }
 
+// POST {"artaId","event","hhmm"} ke Edge Function notify; true bila terkirim (atau tidak perlu diulang)
+static bool fbNotif(HTTPClient &http, WiFiClientSecure &cli, uint8_t ev) {
+  if (!http.begin(cli, String(ARTA_SUPABASE_URL) + "/functions/v1/notify")) return false;
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("x-device-token", ARTA_DEVICE_TOKEN);
+  char hhmm[8] = "--:--"; struct tm ti;
+  if (jam_lokal(&ti)) snprintf(hhmm, sizeof hhmm, "%02d:%02d", ti.tm_hour, ti.tm_min);
+  JsonDocument d; d["artaId"] = ARTA_PATIENT_ID; d["event"] = NOTIF_NAMA[ev]; d["hhmm"] = hhmm;
+  String body; serializeJson(d, body);
+  int code = http.POST(body);
+  notifCode = code;
+  http.end();
+  return code > 0 && code < 500;                              // 4xx (token salah dsb.) tidak diulang
+}
+
 static void netTask(void *) {
   WiFiClientSecure cli; cli.setInsecure();
   HTTPClient http; http.setReuse(true); http.setTimeout(5000);
@@ -112,6 +153,18 @@ static void netTask(void *) {
     artaWifiJaga();
     if (WiFi.status() == WL_CONNECTED) {
       uint32_t ms = millis();
+      static uint8_t coba = 0; static uint32_t tCoba = 0;
+      uint8_t ev = 0;
+      portENTER_CRITICAL(&mux); if (notifN) ev = notifQ[notifH]; portEXIT_CRITICAL(&mux);
+      if (ev && ms - tCoba > 10000UL * coba) {                // notifikasi didahulukan; gagal: ulang 10, 20, ... dtk
+        tCoba = ms;
+        if (fbNotif(http, cli, ev) || ++coba >= 5) {
+          coba = 0;
+          portENTER_CRITICAL(&mux); notifH = (notifH + 1) % 4; notifN--; portEXIT_CRITICAL(&mux);
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+        continue;
+      }
       disp_status_t s; char msg[64]; uint32_t mid; ArtaSensor c;
       portENTER_CRITICAL(&mux); s = pubStatus; memcpy(msg, pubMsg, sizeof msg); mid = pubMid; c = cam; portEXIT_CRITICAL(&mux);
       int key = s.used * 1000 + s.taken * 10 + s.state + (s.mode == 'M' ? 100000 : 0);
@@ -206,12 +259,63 @@ static void apply_status(const disp_status_t &n) {
     bool dariTunggu = prevState == DS_TUNGGU;
     if (aktif && (prevState == DS_SIAP || prevState == DS_HABIS)) ui_show(UI_DISPENSE);
     else if (dariTunggu && n.taken > prevTaken) {
-      strlcpy(S->done_time, S->clock, sizeof S->done_time); riwayat_catat(); riwayat_tampil(S); ui_show(UI_DONE);
+      strlcpy(S->done_time, S->clock, sizeof S->done_time); riwayat_catat(); riwayat_tampil(S); ui_show(UI_DONE); notif_kirim(NT_DONE);
     } else if (dariTunggu) ui_show(UI_MISSED);
+    if (n.state == DS_TUNGGU) audio_play(AU_MINUM);           // kaplet keluar: minta minum di depan kamera
+    if (n.state == DS_HABIS) audio_play_nanti(AU_HABIS, dariTunggu ? 4000 : 0);   // jangan potong klip selesai/terlewat
     if (n.state == DS_HABIS) ui_toast(S->lang_id ? "Blister habis - minta PMO isi ulang" : "Blister empty - ask your PMO to refill");
   }
   prevState = n.state; prevTaken = n.taken;
   ui_refresh();
+}
+
+// Pengingat jadwal, kedua mode. Kaplet TIDAK keluar sendiri: pasien merespons dulu (ketuk "Saya siap" atau
+// jari di MAX30102, lihat .ino), lalu cek kesehatan di layar PPG, baru dispenser bekerja.
+//   T0   : layar Alarm, klip 001, buzzer 3x, push "alarm" ke HP   (diulang tiap 1 menit selama layar terbuka)
+//   T+15 : layar Alarm lagi (tunda diabaikan), klip 007, buzzer 5x, push "alarm15"
+//   T+30 : jendela tutup tanpa kaplet keluar -> layar Terlewat, klip 005, push "missed" (HP pasien & PMO)
+static void pengingat(const disp_status_t &n) {
+  static bool aktif = false;
+  static int tahap = 0, usedAwal = 0;
+  static uint32_t tBunyi = 0, tTutup = 0;
+  static ui_screen_t prevScr = UI_BOOT;
+  uint32_t now = millis();
+  ui_screen_t cur = ui_current();
+  if (prevScr == UI_ALARM && cur != UI_ALARM) tTutup = now;   // ditunda / ditutup / pasien merespons
+  prevScr = cur;
+
+  if (!n.jadwal) {
+    if (aktif) {
+      aktif = false;
+      bool keluar = n.used != usedAwal || n.state == DS_KELUAR || n.state == DS_TUNGGU;
+      if (!keluar && n.used < TOTAL_OBAT) {
+        ui_show(UI_MISSED); prevScr = UI_MISSED;
+        link_msg(ui_state()->lang_id ? "Dosis terlewat - PMO diberi tahu" : "Dose missed - PMO notified");
+        notif_kirim(NT_MISSED);
+      }
+    }
+    return;
+  }
+  int telat = ARTA_JENDELA_MENIT * 60 - n.sisa_s;              // detik sejak jam jadwal
+  if (!aktif) {
+    aktif = true; usedAwal = n.used; tTutup = 0; tBunyi = 0;
+    tahap = telat >= TAHAP2_S ? 1 : 0;
+    notif_kirim(tahap ? NT_ALARM15 : NT_ALARM);
+  } else if (tahap == 0 && telat >= TAHAP2_S) {
+    tahap = 1; tTutup = 0; tBunyi = 0;
+    notif_kirim(NT_ALARM15);
+  }
+  // layar yang boleh ditimpa Alarm (bukan di tengah alur cek kesehatan / dispensing / isian)
+  bool bebas = cur == UI_HOME || cur == UI_MENU || cur == UI_SETTINGS || cur == UI_MISSED || cur == UI_DONE;
+  if (cur != UI_ALARM && bebas && (!tTutup || now - tTutup > TUNDA_MS)) {
+    ui_state()->alarm_left_s = n.sisa_s;
+    ui_show(UI_ALARM); cur = prevScr = UI_ALARM; tBunyi = 0;
+  }
+  if (cur == UI_ALARM && (!tBunyi || now - tBunyi > ALARM_ULANG_MS)) {
+    tBunyi = now;
+    audio_play(tahap ? AU_ALARM15 : AU_ALARM);
+    link_bip(tahap ? 5 : 3);
+  }
 }
 
 void link_tick(void) {
@@ -224,21 +328,18 @@ void link_tick(void) {
 
   disp_status_t n; disp_status(&n);
 
-  // mode manual: alarm saat jadwal tiba, diulang tiap 5 menit selama dosis belum diambil
-  static uint32_t tAlarm = 0;
-  static bool alarmPernah = false;
-  if (!n.jadwal) alarmPernah = false;
-  else if (n.mode == 'M' && ui_current() == UI_HOME && (!alarmPernah || millis() - tAlarm > 300000)) {
-    alarmPernah = true; tAlarm = millis();
-    S->alarm_left_s = n.sisa_s; ui_show(UI_ALARM); link_bip(5);
-  }
+  pengingat(n);
   if (n.mode != last.mode || n.used != last.used || n.taken != last.taken || n.state != last.state || strcmp(n.next, last.next)) {
     last = n;
     portENTER_CRITICAL(&mux); pubStatus = n; portEXIT_CRITICAL(&mux);
     apply_status(n);
   }
 
-  if (millis() - lastSend >= ARTA_KIRIM_MS) { lastSend = millis(); ctl.ppgAktif = ui_current() == UI_PPG; artaKirim(ctl, ARTA_MSG_KONTROL); }
+  if (millis() - lastSend >= ARTA_KIRIM_MS) {
+    lastSend = millis();
+    ctl.ppgAktif = ui_current() == UI_PPG || ui_current() == UI_ALARM;   // saat alarm: MAX30102 menyala agar jari terdeteksi
+    artaKirim(ctl, ARTA_MSG_KONTROL);
+  }
 
   bool camOk = link_cam_ok();
   if (camOk != lastCam) {
@@ -263,8 +364,12 @@ void link_tick(void) {
     bool wok = link_watch_ok();
     bool jari = camOk && c.jari;
     S->finger = jari || (wok && w.hr > 0);
-    if (jari)     { if (c.hr > 0) S->hr = c.hr; if (c.spo2 > 0) S->spo2 = c.spo2; }
-    else if (wok) { if (w.hr > 0) S->hr = w.hr; if (w.spo2 > 0) S->spo2 = w.spo2; }
+    // selalu mengikuti data terkini: tanpa jari / sensor kehilangan sinyal -> 0 ("--"), tidak menahan angka lama
+    if (jari)     { S->hr = c.hr > 0 ? c.hr : 0; S->spo2 = c.spo2 > 0 ? c.spo2 : 0; }
+    else if (wok) { S->hr = w.hr > 0 ? w.hr : 0; S->spo2 = w.spo2 > 0 ? w.spo2 : 0; }
+    else          { S->hr = 0; S->spo2 = 0; }
+    S->hrv = jari && c.rmssd >= 0;                    // HRV hanya dari sensor di kotak (jam tangan tidak mengirim)
+    S->rmssd = S->hrv ? c.rmssd : 0; S->sdnn = S->hrv ? c.sdnn : 0; S->pnn50 = S->hrv ? c.pnn50 : 0;
     if (wok && w.bat >= 0) S->battery = w.bat;
     bool wifi = WiFi.status() == WL_CONNECTED;
     snprintf(S->wifi, sizeof S->wifi, wifi ? "* %s" : "offline", ARTA_WIFI_SSID);
@@ -277,7 +382,7 @@ void link_init(void) {
   strlcpy(S->device_id, ARTA_PATIENT_ID, sizeof S->device_id);
   strlcpy(S->wifi, "...", sizeof S->wifi);
   S->cur_cell = -1; S->online = false; S->autonomous = true;
-  S->hr = 0; S->spo2 = 0; S->finger = false;
+  S->hr = 0; S->spo2 = 0; S->hrv = false; S->rmssd = S->sdnn = S->pnn50 = 0; S->finger = false;
   // tidak ada angka contoh: kosong ("--") sampai data asli datang
   S->humidity = -1; S->battery = -1; S->day = 0; S->week_taken = 0; S->week_total = 0; S->streak = 0;
   S->total_days = LAMA_PENGOBATAN; strlcpy(S->done_time, "--:--", sizeof S->done_time);

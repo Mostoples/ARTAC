@@ -25,9 +25,9 @@
 #include <Wire.h>
 #include <DHT.h>
 #include <MAX30105.h>
-#include <heartRate.h>
 #include "esp_camera.h"
 #include "config.h"
+#include "ppg.h"          // setelah config.h: memakai PPG_AMBANG_JARI
 #include "arta_proto.h"
 
 // ---- Pin AI-Thinker ESP32-CAM ----
@@ -109,63 +109,78 @@ static MAX30105 ppg;
 static bool maxOk = false;
 static bool alarmLingkungan = false;       // suhu/lembap di bawah batas normal
 
+// 25 Hz (100 sps, rata-rata 4): cocok dengan algoritma SpO2 Maxim, dan FIFO 32 sampel menampung ~1,3 dtk
+// bila loop tersendat (pada 100 Hz hanya 0,3 dtk). Parameter sama dengan Scentra1.
+static bool ppgInit() {
+  if (!ppg.begin(Wire, I2C_SPEED_FAST)) return false;
+  ppg.setup(0x24, 4, 2, 100, 411, 4096);                   // merah+IR
+  ppg.setPulseAmplitudeGreen(0);
+  return true;
+}
+
 static void sensorBegin() {
   dht.begin();
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  maxOk = ppg.begin(Wire, I2C_SPEED_FAST);
-  if (maxOk) ppg.setup(0x1F, 4, 2, 400, 411, 4096);       // merah+IR, 100 sampel/dtk
-  else Serial.println("MAX30102 TIDAK terdeteksi - cek SDA 15 / SCL 14");
+  Wire.setTimeOut(50);                                     // bus macet tidak menahan loop
+  maxOk = ppgInit();
+  if (!maxOk) Serial.println("MAX30102 TIDAK terdeteksi - cek SDA 15 / SCL 14");
 }
 
-// SpO2 memakai rumus empiris 110 - 25R (belum dikalibrasi klinis).
+// Bebaskan bus I2C yang ditahan slave (9 pulsa SCL + kondisi STOP), lalu pasang ulang.
+static void i2cPulihkan() {
+  Wire.end();
+  pinMode(PIN_I2C_SCL, OUTPUT_OPEN_DRAIN); pinMode(PIN_I2C_SDA, INPUT_PULLUP);
+  for (int i = 0; i < 9; i++) { digitalWrite(PIN_I2C_SCL, LOW); delayMicroseconds(6); digitalWrite(PIN_I2C_SCL, HIGH); delayMicroseconds(6); }
+  pinMode(PIN_I2C_SDA, OUTPUT_OPEN_DRAIN);
+  digitalWrite(PIN_I2C_SDA, LOW); delayMicroseconds(6); digitalWrite(PIN_I2C_SCL, HIGH); delayMicroseconds(6); digitalWrite(PIN_I2C_SDA, HIGH); delayMicroseconds(6);
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  Wire.setTimeOut(50);
+}
+
+// HR & SpO2: lihat ppg.h (bandpass, hitung denyut 15 dtk, SpO2 Maxim). Kalibrasi SpO2: PPG_SPO2_CAL_A/B.
 static void ppgTick() {
-  static float rates[4]; static int rn = 0, ri = 0; static uint32_t lastBeat = 0, nextSpo2 = 0;
-  static float dcR = 0, dcI = 0, acR = 0, acI = 0, spo2 = 0; static int hr = -1; static bool jari = false;
-  if (!maxOk) return;
-  // MAX30102 hanya menyala selama layar membuka halaman Kesehatan (dan layar masih terdengar)
+  static PpgProc proc;
+  static uint32_t tPanggil = 0, tSampel = 0, tPulih = 0;
   static bool nyala = true;                                // setelah setup() sensor menyala
+  uint32_t now = millis();
   bool perlu;
-  portENTER_CRITICAL(&mux); perlu = ctl.ppgAktif && millis() - tKontrol < 3000; portEXIT_CRITICAL(&mux);
+  portENTER_CRITICAL(&mux); perlu = ctl.ppgAktif && now - tKontrol < 3000; portEXIT_CRITICAL(&mux);
+
+  if (!maxOk) {                                            // tidak terdeteksi: coba lagi tiap 3 dtk selama halaman Kesehatan dibuka
+    if (!perlu || now - tPulih < 3000) return;
+    tPulih = now; maxOk = ppgInit();
+    if (!maxOk) return;
+    portENTER_CRITICAL(&mux); laporan.maxOk = 1; portEXIT_CRITICAL(&mux);
+    nyala = true; tSampel = now; proc.reset();
+  }
+  // MAX30102 hanya menyala selama layar membuka halaman Kesehatan (dan layar masih terdengar)
   if (perlu != nyala) {
-    nyala = perlu;
+    nyala = perlu; proc.reset(); tSampel = now;
     if (nyala) { ppg.wakeUp(); ppg.clearFIFO(); } else ppg.shutDown();
+    if (!nyala) { portENTER_CRITICAL(&mux); laporan.jari = 0; laporan.hr = laporan.spo2 = laporan.rmssd = laporan.sdnn = laporan.pnn50 = -1; portEXIT_CRITICAL(&mux); }
   }
-  if (!nyala) {
-    if (jari || hr >= 0) {
-      jari = false; rn = ri = 0; lastBeat = 0; dcR = dcI = acR = acI = spo2 = 0; hr = -1;
-      portENTER_CRITICAL(&mux); laporan.jari = 0; laporan.hr = laporan.spo2 = -1; portEXIT_CRITICAL(&mux);
-    }
-    return;
-  }
+  if (!nyala) return;
+
+  // Loop tersendat > 1 dtk (WiFi/kamera): FIFO 32 sampel sudah melimpah, urutan sampel putus -> mulai bersih.
+  if (tPanggil && now - tPanggil > 1000) { ppg.clearFIFO(); proc.reset(); tSampel = now; }
+  tPanggil = now;
+
   ppg.check();
   while (ppg.available()) {
-    uint32_t red = ppg.getFIFORed(), ir = ppg.getFIFOIR(), now = millis();
+    uint32_t red = ppg.getFIFORed(), ir = ppg.getFIFOIR();
     ppg.nextSample();
-    jari = ir > PPG_AMBANG_JARI;
-    if (!jari) { rn = ri = 0; lastBeat = 0; dcR = dcI = acR = acI = spo2 = 0; hr = -1; continue; }
-    if (checkForBeat((long)ir)) {
-      if (lastBeat) {
-        float bpm = 60000.f / (now - lastBeat);
-        if (bpm > 40 && bpm < 190) {
-          rates[ri] = bpm; ri = (ri + 1) % 4; if (rn < 4) rn++;
-          float t = 0; for (int i = 0; i < rn; i++) t += rates[i]; hr = (int)(t / rn + .5f);
-        }
-      }
-      lastBeat = now;
-    }
-    if (!dcR) { dcR = red; dcI = ir; nextSpo2 = now + 3000; }
-    dcR += (red - dcR) * .02f; dcI += (ir - dcI) * .02f;
-    float dr = red - dcR, di = ir - dcI;
-    acR += (dr * dr - acR) * .01f; acI += (di * di - acI) * .01f;
-    if (now >= nextSpo2 && acR > 1 && acI > 1) {
-      nextSpo2 = now + 1000;
-      float r = (sqrtf(acR) / dcR) / (sqrtf(acI) / dcI);
-      float v = constrain(110.f - 25.f * r, 80.f, 100.f);
-      spo2 = spo2 ? spo2 * .8f + v * .2f : v;
-    }
+    proc.push(red, ir);
+    tSampel = now;
+  }
+  // Sensor diam > 3 dtk padahal menyala: bus I2C macet -> pulihkan & inisialisasi ulang
+  if (now - tSampel > 3000 && now - tPulih > 3000) {
+    tPulih = now; Serial.println("MAX30102 macet, pulihkan I2C");
+    i2cPulihkan(); maxOk = ppgInit(); tSampel = millis(); proc.reset();
+    if (!maxOk) { portENTER_CRITICAL(&mux); laporan.maxOk = 0; laporan.jari = 0; laporan.hr = laporan.spo2 = laporan.rmssd = laporan.sdnn = laporan.pnn50 = -1; portEXIT_CRITICAL(&mux); return; }
   }
   portENTER_CRITICAL(&mux);
-  laporan.jari = jari; laporan.hr = jari ? hr : -1; laporan.spo2 = (jari && spo2 > 0) ? (int)(spo2 + .5f) : -1;
+  laporan.jari = proc.jari(); laporan.hr = proc.hr(); laporan.spo2 = proc.spo2();
+  laporan.rmssd = proc.rmssd(); laporan.sdnn = proc.sdnn(); laporan.pnn50 = proc.pnn50();
   portEXIT_CRITICAL(&mux);
 }
 
@@ -356,7 +371,7 @@ static void linkTick() {
   uint32_t id; uint8_t kantong;
   portENTER_CRITICAL(&mux); id = ctl.watchId; kantong = ctl.kantong; portEXIT_CRITICAL(&mux);
   if (!id || id == selesai) return;
-  portENTER_CRITICAL(&mux); laporan.jari = 0; laporan.hr = laporan.spo2 = -1; portEXIT_CRITICAL(&mux);   // PPG berhenti selama memantau
+  portENTER_CRITICAL(&mux); laporan.jari = 0; laporan.hr = laporan.spo2 = laporan.rmssd = laporan.sdnn = laporan.pnn50 = -1; portEXIT_CRITICAL(&mux);   // PPG berhenti selama memantau
   lapor(id, WATCH_JALAN);
   int r = watchSession(kantong, id);
   selesai = id;
@@ -422,9 +437,9 @@ static void handleCapture() {
 
 static void handleSensor() {   // nilai sensor via WiFi: http://arta-cam.local/sensor
   ArtaSensor m; portENTER_CRITICAL(&mux); m = laporan; portEXIT_CRITICAL(&mux);
-  char b[160];
-  snprintf(b, sizeof b, "{\"suhu\":%.1f,\"lembap\":%.1f,\"maxOk\":%d,\"jari\":%d,\"hr\":%d,\"spo2\":%d,\"kameraOk\":%d,\"alarm\":%d}",
-           isnan((float)m.suhu) ? -1.0f : (float)m.suhu, isnan((float)m.lembap) ? -1.0f : (float)m.lembap, (int)maxOk, (int)m.jari, (int)m.hr, (int)m.spo2, (int)m.kameraOk, (int)alarmLingkungan);
+  char b[220];
+  snprintf(b, sizeof b, "{\"suhu\":%.1f,\"lembap\":%.1f,\"maxOk\":%d,\"jari\":%d,\"hr\":%d,\"spo2\":%d,\"rmssd\":%d,\"sdnn\":%d,\"pnn50\":%d,\"kameraOk\":%d,\"alarm\":%d}",
+           isnan((float)m.suhu) ? -1.0f : (float)m.suhu, isnan((float)m.lembap) ? -1.0f : (float)m.lembap, (int)maxOk, (int)m.jari, (int)m.hr, (int)m.spo2, (int)m.rmssd, (int)m.sdnn, (int)m.pnn50, (int)m.kameraOk, (int)alarmLingkungan);
   web.sendHeader("Cache-Control", "no-store"); web.send(200, "application/json", b);
 }
 
@@ -441,7 +456,7 @@ void setup() {
   Serial.begin(115200); delay(300);
   Serial.println("\nArta-C EspCam");
   pinMode(PIN_FLASH_LED, OUTPUT); digitalWrite(PIN_FLASH_LED, LOW);
-  laporan.suhu = laporan.lembap = NAN; laporan.hr = laporan.spo2 = -1;
+  laporan.suhu = laporan.lembap = NAN; laporan.hr = laporan.spo2 = laporan.rmssd = laporan.sdnn = laporan.pnn50 = -1;
   camOk = camInit();
   sensorBegin();
   laporan.kameraOk = camOk; laporan.maxOk = maxOk;
@@ -469,7 +484,7 @@ void loop() {
     if (line == "snap") captureSession("manual", 0);
     else if (line == "watch") Serial.printf("WATCH uji: %d\n", watchSession(0, 0));
     else if (line == "bip") bipAntre = 3;
-    else if (line == "sensor") Serial.printf("suhu %.1f lembap %.1f alarm %d | max %d jari %d hr %d spo2 %d | wifi %d\n", (float)laporan.suhu, (float)laporan.lembap, (int)alarmLingkungan, maxOk, laporan.jari, (int)laporan.hr, (int)laporan.spo2, (int)(WiFi.status() == WL_CONNECTED));
+    else if (line == "sensor") Serial.printf("suhu %.1f lembap %.1f alarm %d | max %d jari %d hr %d spo2 %d hrv %d/%d/%d | wifi %d\n", (float)laporan.suhu, (float)laporan.lembap, (int)alarmLingkungan, maxOk, laporan.jari, (int)laporan.hr, (int)laporan.spo2, (int)laporan.rmssd, (int)laporan.sdnn, (int)laporan.pnn50, (int)(WiFi.status() == WL_CONNECTED));
     else if (line == "scan") { int n = WiFi.scanNetworks(); for (int i = 0; i < n; i++) Serial.printf("  %-24s %4d dBm ch%d enc%d\n", WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i), (int)WiFi.encryptionType(i)); }
   }
 }

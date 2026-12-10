@@ -33,8 +33,7 @@ const swipe = a => show(D.nav[now][a]);
 const TAP = {
   beranda: [[10, 32, 180, 230, 'alarm'], [188, 100, 310, 162, 'isi_ulang']],
   menu: [[10, 32, 310, 88, 'kesehatan'], [10, 94, 310, 150, 'isi_ulang'], [10, 156, 310, 212, 'pengaturan']],
-  kesehatan: [[112, 136, 208, 230, 'isi_tensi'], [214, 136, 310, 230, 'isi_gula']],
-  isi_tensi: [[12, 188, 308, 228, 'kesehatan']],
+  kesehatan: [[214, 136, 310, 230, 'isi_gula']],
   isi_gula: [[12, 188, 308, 228, 'kesehatan']]};
 function tap(e) {
   const r = $('layar').getBoundingClientRect(), b = $('layar').clientLeft;

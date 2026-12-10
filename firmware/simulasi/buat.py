@@ -10,7 +10,7 @@ for n in ['splash', *nav]:
     b = io.BytesIO()
     Image.open(out / f'{n}.ppm').save(b, 'PNG')
     img[n] = 'data:image/png;base64,' + base64.b64encode(b.getvalue()).decode()
-judul = {'beranda': 'Beranda', 'menu': 'Menu', 'kesehatan': 'Kesehatan', 'isi_tensi': 'Isi tensi', 'isi_gula': 'Isi gula darah', 'pengaturan': 'Pengaturan', 'isi_ulang': 'Isi ulang',
+judul = {'beranda': 'Beranda', 'menu': 'Menu', 'kesehatan': 'Kesehatan', 'isi_gula': 'Isi gula darah', 'pengaturan': 'Pengaturan', 'isi_ulang': 'Isi ulang',
          'alarm': 'Alarm', 'wajah': 'Cek wajah', 'ppg_alur': 'Cek PPG (dalam alur)', 'dispensing': 'Mengeluarkan obat',
          'selesai': 'Selesai', 'terlewat': 'Dosis terlewat'}
 page = (here / 'templat.html').read_text()

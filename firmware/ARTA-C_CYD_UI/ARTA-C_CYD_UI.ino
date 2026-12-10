@@ -17,6 +17,7 @@
 #include "link.h"
 #include "dispenser.h"
 #include "ota.h"
+#include "audio.h"
 
 #define DEMO_MODE 0
 // LINK_MODE 1 : layar menggerakkan servo, terhubung ke ESP32-CAM (ESP-NOW) & jam tangan (WiFi/Firebase), lihat dispenser.cpp / link.cpp.
@@ -127,13 +128,20 @@ static uint32_t flow_t = 0;
 static void flow_go(ui_screen_t sc) { flow_at = sc; flow_t = millis(); ui_show(sc); }
 static void T(const char *en, const char *id) { ui_toast(ui_state()->lang_id ? id : en); }
 
-// tensi & gula darah isian pengguna, disimpan di NVS
+// Cek kesehatan sebelum kaplet keluar (LINK_MODE): jari harus menempel dan HR + SpO2 terbaca
+// selama PPG_STABIL_MS (total minimal PPG_MIN_MS). Tanpa jari PPG_BATAS_MS -> kembali ke Beranda.
+#define PPG_MIN_MS    10000
+#define PPG_STABIL_MS 5000
+#define PPG_BATAS_MS  180000
+static uint32_t ppg_t0 = 0, ppg_ok_t = 0, ppg_jari_t = 0;
+static void ppg_mulai() { ppg_t0 = ppg_jari_t = millis(); ppg_ok_t = 0; }
+
+// gula darah isian pengguna, disimpan di NVS
 static Preferences vital;
 static void vital_muat() {
   vital.begin("vital", false);
   ui_state_t *s = ui_state();
-  s->bp_sys = vital.getInt("sys", 0); s->bp_dia = vital.getInt("dia", 0); s->glucose = vital.getInt("gula", 0);
-  vital.getString("tensiW", s->bp_time, sizeof s->bp_time);
+  s->glucose = vital.getInt("gula", 0);
   vital.getString("gulaW", s->glu_time, sizeof s->glu_time);
   s->lang_id = vital.getBool("indo", true);
 }
@@ -143,10 +151,9 @@ static void vital_simpan() {
   char w[12] = "";
   if (jam_lokal(&t)) strftime(w, sizeof w, "%H:%M %d/%m", &t);
   // ui.cpp mengosongkan waktu pada nilai yang baru diisi
-  if (s->bp_sys && !s->bp_time[0]) strlcpy(s->bp_time, w, sizeof s->bp_time);
   if (s->glucose && !s->glu_time[0]) strlcpy(s->glu_time, w, sizeof s->glu_time);
-  vital.putInt("sys", s->bp_sys); vital.putInt("dia", s->bp_dia); vital.putInt("gula", s->glucose);
-  vital.putString("tensiW", s->bp_time); vital.putString("gulaW", s->glu_time);
+  vital.putInt("gula", s->glucose);
+  vital.putString("gulaW", s->glu_time);
 }
 
 static void on_action(ui_action_t a) {
@@ -157,8 +164,13 @@ static void on_action(ui_action_t a) {
       s->face_progress = 0; s->disp_i = 1;
       if (s->blister_left <= 0) { T("Blister empty - refill first", "Blister habis - isi ulang dulu"); ui_show(UI_REFILL); break; }
 #if LINK_MODE
-      // langsung keluarkan obat; verifikasi minum dilakukan kamera setelah kaplet keluar
-      s->disp_i = 0; link_send("TAKE"); flow = true; flow_go(UI_DISPENSE); break;
+      {
+        disp_status_t st; disp_status(&st);
+        if (st.mode == 'A' && !st.jadwal) { T("Not dose time yet", "Belum jadwal minum obat"); ui_show(UI_HOME); break; }
+      }
+      // cek kesehatan dulu (jari di MAX30102), kaplet keluar setelah PPG terbaca; lalu kamera memverifikasi minum
+      audio_stop(); ppg_mulai(); flow = true; flow_go(UI_PPG);
+      T("Place your finger on the sensor", "Tempelkan jari di sensor"); break;
 #else
       flow = true; flow_go(UI_FACE); break;
 #endif
@@ -210,12 +222,22 @@ static void flow_tick(uint32_t now) {
   switch (flow_at) {
     case UI_FACE:     if (s->face_progress >= 100 && now - flow_t > 900) flow_go(UI_PPG); break;
     case UI_PPG:
-      if (now - flow_t > 15000) {                              // PPG jari perlu +-15 dtk
 #if LINK_MODE
-        link_send("TAKE"); flow_go(UI_DISPENSE);              // dispenser bekerja; layar mengikuti statusnya (link.cpp)
-#else
-        s->disp_i = 1; s->taken_mask = 0x1F; flow_go(UI_DISPENSE);
+      {
+        bool jari = link_jari();
+        bool terbaca = jari && s->hr > 0 && s->spo2 > 0;
+        if (jari) ppg_jari_t = now;
+        if (!terbaca) ppg_ok_t = 0; else if (!ppg_ok_t) ppg_ok_t = now;
+        if (terbaca && now - ppg_ok_t >= PPG_STABIL_MS && now - ppg_t0 >= PPG_MIN_MS) {
+          s->disp_i = 0; link_send("TAKE"); flow_go(UI_DISPENSE);   // dispenser bekerja; layar mengikuti statusnya (link.cpp)
+        } else if (now - ppg_jari_t > PPG_BATAS_MS) {
+          flow = false; ui_show(UI_HOME); T("Health check not done", "Cek kesehatan belum dilakukan");
+        }
+      }
+      break;
 #endif
+      if (now - flow_t > 15000) {                              // simulasi: PPG jari +-15 dtk
+        s->disp_i = 1; s->taken_mask = 0x1F; flow_go(UI_DISPENSE);
       }
       break;
     case UI_DISPENSE:
@@ -273,6 +295,7 @@ void setup() {
   ui_init();
   vital_muat();
   ui_set_action_cb(on_action);
+  audio_init();
 #if LINK_MODE
   link_init();
 #endif
@@ -295,7 +318,23 @@ void loop() {
   last = now;
   lv_timer_handler();
   ui_state_t *s = ui_state();
+#if LINK_MODE
+  // alarm berbunyi + pasien menempelkan jari di MAX30102 = sama dengan ketuk "Saya siap"
+  if (ui_current() == UI_ALARM && link_jari()) on_action(UI_ACT_READY);
+#endif
   flow_tick(now);
+  audio_tick();
+  {                                  // suara mengikuti layar yang baru muncul
+    static ui_screen_t prev = UI_BOOT;
+    ui_screen_t cur = ui_current();
+    if (cur != prev) {
+      prev = cur;
+      if (cur == UI_ALARM && !LINK_MODE) audio_play(AU_ALARM);   // LINK_MODE: link.cpp (tahap T0 / T+15)
+      else if (cur == UI_DISPENSE) audio_play(AU_DISPENSE);
+      else if (cur == UI_DONE) audio_play(AU_DONE);
+      else if (cur == UI_MISSED) audio_play(AU_MISSED);
+    }
+  }
 #if LINK_MODE
   link_tick();
   ota_tick();

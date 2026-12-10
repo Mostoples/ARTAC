@@ -27,7 +27,7 @@ static void dump(const char *path) {
 
 // geser: 1 = dibuka lewat geser kanan dari Beranda; aksi >= 0 = lalu diketuk dari Menu
 static const struct { const char *nama; ui_screen_t id; } L[] = {
-  {"beranda", UI_HOME}, {"menu", UI_MENU}, {"kesehatan", UI_PPG}, {"isi_tensi", UI_INPUT}, {"isi_gula", UI_INPUT},
+  {"beranda", UI_HOME}, {"menu", UI_MENU}, {"kesehatan", UI_PPG}, {"isi_gula", UI_INPUT},
   {"isi_ulang", UI_REFILL}, {"pengaturan", UI_SETTINGS}, {"alarm", UI_ALARM}, {"wajah", UI_FACE}, {"ppg_alur", UI_PPG},
   {"dispensing", UI_DISPENSE}, {"selesai", UI_DONE}, {"terlewat", UI_MISSED}};
 static const int N = sizeof L / sizeof L[0];
@@ -43,8 +43,7 @@ static void buka(int i) {
   bool lewat_menu = !strcmp(n, "menu") || !strcmp(n, "kesehatan") || !strncmp(n, "isi_", 4) || !strcmp(n, "pengaturan");
   if (!lewat_menu) { ui_show(L[i].id); run(600); return; }
   ui_swipe(UI_SWIPE_LEFT); run(600);                           // Menu
-  if (!strcmp(n, "kesehatan") || !strcmp(n, "isi_tensi") || !strcmp(n, "isi_gula")) ketuk(100, 60);
-  if (!strcmp(n, "isi_tensi")) ketuk(160, 180);
+  if (!strcmp(n, "kesehatan") || !strcmp(n, "isi_gula")) ketuk(100, 60);
   if (!strcmp(n, "isi_gula")) ketuk(262, 180);
   if (!strcmp(n, "isi_ulang")) ketuk(100, 122);
   if (!strcmp(n, "pengaturan")) ketuk(100, 184);
@@ -68,7 +67,7 @@ int main() {
   strcpy(S->wifi, "* arta-c"); strcpy(S->device_id, "ARTA-C");
   S->blister_left = 26; S->caplets_per_dose = 1; S->disp_n = 1; S->disp_i = 0; S->taken_mask = 3; S->cur_cell = 2; S->blister_row = 1;
   S->face_progress = 60; S->day = 12; S->week_taken = 11; S->week_total = 14; S->streak = 5;
-  S->bp_sys = 0; S->glucose = 0; S->hr = 0; S->spo2 = 0;
+  S->glucose = 0; S->hr = 0; S->spo2 = 0;
   run(3600); dump("splash.ppm");
 
   static const char *arah[] = {"kiri", "kanan", "atas", "bawah"};

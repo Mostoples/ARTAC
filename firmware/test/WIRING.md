@@ -9,7 +9,7 @@
 Tombol memakai **BOOT** bawaan board (GPIO9), tanpa kabel tambahan.
 
 Jangan ambil daya servo dari pin 5V/3V3 C3. Pastikan horn atau rack bebas bergerak
-penuh 0–180 derajat.
+penuh 20–160 derajat.
 
 ## Di layar CYD
 
@@ -18,9 +18,9 @@ Servo pelatuk (IO1) tidak diuji dengan sketch ini karena IO1 dipakai Serial.
 
 ## Cara pakai
 
-1. Saat menyala, servo langsung ke 0 derajat.
-2. Tekan BOOT: servo berputar terus 0 → 180 → 0.
-3. Tekan BOOT lagi: berhenti dan kembali ke 0 derajat.
+1. Saat menyala, servo langsung ke 20 derajat.
+2. Tekan BOOT: servo berputar terus 20 → 160 → 20.
+3. Tekan BOOT lagi: berhenti dan kembali ke 20 derajat.
 
 Tekan BOOT setelah board menyala. Menahannya saat reset membuat C3 masuk mode upload.
 

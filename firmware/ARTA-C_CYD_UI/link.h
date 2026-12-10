@@ -12,4 +12,5 @@ bool link_watch_ok(void);           // data Smartwatch masih baru (< 90 dtk)
 void link_diag(char *out, unsigned n);  // JSON diagnosis untuk http://arta-layar.local/status
 char link_mode(void);               // 'A' otomatis | 'M' manual
 void link_pause(bool p);            // hentikan sementara lalu lintas Firebase (dipakai saat update OTA)
+bool link_jari(void);               // jari menempel di MAX30102 (lewat ESP32-CAM)
 bool link_dispensing(void);         // sedang mengeluarkan / menunggu verifikasi

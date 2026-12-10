@@ -84,6 +84,21 @@ npx supabase functions deploy dose-history --project-ref bhiooolzolqbddozzbqx --
 ```
 Kamera dipilih dari field pasien `camId`, atau dari secret `CAM_MAP` (JSON `{"<ID alat ARTA-C>":"<DEVICE_ID kamera>"}`, bawaan `{"TBC-2026-089":"arta-cam-01"}`). Batas alarm buzzer ESP32-CAM (`SUHU_MIN`, `LEMBAP_MIN` di `EspCam/config.h`) sama dengan `TEMP_LIMITS.min` dan `HUMID_LIMITS.min` di `public/js/logic.js`; ubah keduanya bersamaan.
 
+**8. Notifikasi HP (PWA, Web Push).** Layar CYD memanggil Edge Function `notify` di T0, T+15, T+30 (dan saat obat terverifikasi); Supabase meneruskan Web Push ke HP yang berlangganan, tanpa Firebase Cloud Functions. Langkahnya:
+
+| No | Langkah | Perintah / tempat |
+|---|---|---|
+| 8.1 | Buat tabel `push_subs` | Jalankan bagian `push_subs` di `EspCam/supabase/schema.sql` di SQL Editor |
+| 8.2 | Buat pasangan kunci VAPID | `npx web-push generate-vapid-keys` |
+| 8.3 | Simpan kunci di Supabase | `npx supabase secrets set --project-ref bhiooolzolqbddozzbqx VAPID_PUBLIC_KEY="<public>" VAPID_PRIVATE_KEY="<private>" VAPID_SUBJECT="mailto:<email tim>"` |
+| 8.4 | Tempel kunci **public** di web | `VAPID_PUBLIC_KEY` di `public/js/push.js`, lalu `firebase deploy --only hosting` |
+| 8.5 | Deploy fungsi | `npx supabase functions deploy notify --project-ref bhiooolzolqbddozzbqx --no-verify-jwt --use-api` |
+| 8.6 | Isi `ARTA_SUPABASE_URL` dan `ARTA_DEVICE_TOKEN` | `arta_config.h` (token sama dengan `DEVICE_TOKEN`), `./sync_config.sh`, upload CYD |
+| 8.7 | Di HP | Buka `/app`, pasang ke layar utama, Profil → **Aktifkan notifikasi** |
+| 8.8 | Uji tanpa menunggu jadwal | `curl -X POST https://bhiooolzolqbddozzbqx.supabase.co/functions/v1/notify -H "x-device-token: $TOKEN" -H 'content-type: application/json' -d '{"artaId":"TBC-2026-089","event":"alarm","hhmm":"07:00"}'` |
+
+Batasan: getar hanya di Android; iPhone butuh iOS 16.4+ dan PWA yang sudah dipasang; mode senyap/Jangan Ganggu HP tetap berlaku. Suara alarm penuh berbunyi setelah notifikasi disentuh.
+
 ## Board dan library
 
 | Sketch | Board (FQBN) | Library |

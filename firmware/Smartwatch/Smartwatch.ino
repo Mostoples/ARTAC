@@ -260,7 +260,10 @@ static void saveSched() {
 }
 
 // Antrean event offline (JSON lines) -------------------------------------------------
+static void keluhanSave(const char* type, const char* v);
 static void queueEvent(const char* type, const char* value) {
+  // keluhan & SOS juga dikirim ke RTDB agar muncul di web (API_URL boleh kosong)
+  if ((!strcmp(type, "symptom") && strcmp(value, "none")) || !strcmp(type, "sos")) keluhanSave(type, value);
   char ts[32]; isoNow(ts, sizeof ts);
   char line[200];
   snprintf(line, sizeof line, "{\"patient_id\":\"%s\",\"type\":\"%s\",\"value\":\"%s\",\"timestamp\":\"%s\"}",
@@ -359,6 +362,43 @@ static void lonelyFlush() {
   if (!keep.length()) LittleFS.remove("/lonely_out.jsonl");
   else if (sent) { File w = LittleFS.open("/lonely_out.jsonl", FILE_WRITE); if (w) { w.print(keep); w.close(); } }
   if (sent || failed) Serial.printf("[SEPI] terkirim %d, tertunda %d\n", sent, failed);
+}
+
+// ---- Keluhan & SOS: antrean /keluhan_out.jsonl -> RTDB /arta/<id>/keluhan/<ts>_<n> ----
+//   Dibaca web (halaman Keluhan). Kunci unik per kiriman, jadi kirim ulang tidak menggandakan.
+//   Bila jam belum valid saat disimpan, ts=0 lalu diisi waktu kirim begitu jam sudah benar.
+static volatile bool kelFlushNow = false;
+static void keluhanSave(const char* type, const char* v) {
+  static uint8_t seq = 0;
+  char line[128];
+  snprintf(line, sizeof line, "{\"ts\":%ld,\"n\":%u,\"type\":\"%s\",\"v\":\"%s\"}",
+           timeValid() ? (long)time(nullptr) : 0L, (unsigned)(seq++ % 100), type, v);
+  File f = LittleFS.open("/keluhan_out.jsonl", FILE_APPEND);
+  if (f) { f.println(line); f.close(); }
+  trimFile("/keluhan_out.jsonl", 4000);
+  Serial.printf("[KELUHAN] antre %s\n", line);
+  kelFlushNow = true;
+}
+static void keluhanFlush() {
+  if (!LittleFS.exists("/keluhan_out.jsonl") || WiFi.status() != WL_CONNECTED) return;
+  File f = LittleFS.open("/keluhan_out.jsonl", FILE_READ); if (!f) return;
+  String keep; int sent = 0, failed = 0;
+  while (f.available()) {
+    String l = f.readStringUntil('\n'); l.trim();
+    if (l.length() < 5) continue;
+    long ts = 0; int i = l.indexOf("\"ts\":"); if (i >= 0) ts = atol(l.c_str() + i + 5);
+    if (ts < 1600000000 && timeValid()) {                                    // isi waktu yang tertunda
+      ts = (long)time(nullptr);
+      l.replace("\"ts\":0,", String("\"ts\":") + ts + ",");
+    }
+    long n = 0; int j = l.indexOf("\"n\":"); if (j >= 0) n = atol(l.c_str() + j + 4);
+    if (ts >= 1600000000 && !failed && fbPutPath(String("/keluhan/") + ts + "_" + n, l)) sent++;
+    else { keep += l; keep += '\n'; failed++; }
+  }
+  f.close();
+  if (!keep.length()) LittleFS.remove("/keluhan_out.jsonl");
+  else { File w = LittleFS.open("/keluhan_out.jsonl", FILE_WRITE); if (w) { w.print(keep); w.close(); } }
+  if (sent || failed) Serial.printf("[KELUHAN] terkirim %d, tertunda %d\n", sent, failed);
 }
 
 static void syncQueue() {
@@ -1177,7 +1217,7 @@ static void drawSymptoms() {
 }
 
 // ------------------------------------------------------------------ KONDISI + SOS
-static const Rc SOS_R = {14, 216, 212, 42};
+static const Rc SOS_R = {14, 228, 212, 32};          // dipendekkan: ruang untuk status pengukuran di atasnya
 static void vGlyph(int i, int cx, int cy) {
   uint16_t w = COL_TXT;
   if (i == 0) { gfx->fillCircle(cx - 4, cy - 2, 4, w); gfx->fillCircle(cx + 4, cy - 2, 4, w); gfx->fillTriangle(cx - 8, cy, cx + 8, cy, cx, cy + 9, w); }
@@ -1199,11 +1239,24 @@ static void drawVitals(bool full) {
       aaText(lab[i], 70, y + 16, AA_16, COL_SUB, COL_BG, -1);
       if (i < 3) gfx->drawFastHLine(24, y + RH - 2, 192, C565(40, 40, 44));
     }
-    aaRRect(SOS_R.x, SOS_R.y, SOS_R.w, SOS_R.h, 20, COL_ARED, COL_BG);
-    aaText("SOS  Panggil PMO", 120, SOS_R.y + 27, AA_20, COL_TXT, COL_ARED);
+    aaRRect(SOS_R.x, SOS_R.y, SOS_R.w, SOS_R.h, 16, COL_ARED, COL_BG);
+    aaText("SOS  Panggil PMO", 120, SOS_R.y + 23, AA_20, COL_TXT, COL_ARED);
     pageDotsA();
     memset(cv, 0, sizeof cv);
   }
+  // ---- status pengukuran (kanan atas): Tempelkan / Mengukur / Selesai / Ketuk ukur
+  {
+    static char cs[32];
+    if (full) cs[0] = 1;                                 // layar digambar ulang: paksa tulis status
+    const char* st; uint16_t sc;
+    if (!vit::d.hasMax)                         { st = ""; sc = COL_SUB; }
+    else if (vit::d.measuring && !vit::d.finger) { st = "Tempelkan jam ke kulit"; sc = COL_ORANGE; }
+    else if (vit::d.measuring && !vit::d.done)  { st = "Mengukur... tahan diam"; sc = C565(255, 214, 10); }
+    else if (vit::d.done)                       { st = "Selesai - BOOT 2 dtk ulang"; sc = COL_AGREEN; }
+    else                                        { st = "Tahan BOOT 2 dtk: ukur"; sc = COL_SUB; }
+    if (strcmp(cs, st) != 0) { strcpy(cs, st); aaText(st, 120, 222, AA_16, sc, COL_BG, 0, 200); }
+  }
+  bool prov = vit::d.measuring && !vit::d.done;      // angka sementara: abu-abu sampai stabil
   char v[3][16];
   const char* none = vit::d.measuring ? "..." : "--";
   if (hr > 0) snprintf(v[0], 16, "%d bpm", hr); else strcpy(v[0], none);
@@ -1211,10 +1264,11 @@ static void drawVitals(bool full) {
   if (tempC > 0) snprintf(v[2], 16, "%.1f C", tempC); else strcpy(v[2], none);
   bool ok[3] = {hr <= 0 || (hr >= 50 && hr <= 100), spo2 <= 0 || spo2 >= 94, tempC <= 0 || tempC < 37.5f};
   for (int i = 0; i < 3; i++) {
-    char key[32]; snprintf(key, 32, "%d%s", ok[i], v[i]);
+    bool gray = prov && i < 2;
+    char key[32]; snprintf(key, 32, "%d%d%s", ok[i], gray, v[i]);
     if (strcmp(cv[i], key) == 0) continue;
     strcpy(cv[i], key);
-    aaText(v[i], 70, Y0 + i * RH + 44, AA_26, ok[i] ? COL_TXT : COL_ARED, COL_BG, -1, 150);
+    aaText(v[i], 70, Y0 + i * RH + 44, AA_26, !ok[i] ? COL_ARED : gray ? COL_SUB : COL_TXT, COL_BG, -1, 150);
   }
   char ak[32]; snprintf(ak, 32, "%u|%.0f", (unsigned)steps, kcalNow());
   if (strcmp(cv[3], ak) != 0) {
@@ -1492,7 +1546,7 @@ static void secondTick() {
     if (ms - lastNet > 30000) {
       lastNet = ms;
       if (WiFi.status() != WL_CONNECTED) WiFi.begin(WIFI_SSID, WIFI_PASS);
-      else { syncQueue(); lonelyFlush(); }
+      else { syncQueue(); lonelyFlush(); keluhanFlush(); }
     }
     if (WiFi.status() == WL_CONNECTED && ms - lastStat > 300000) {
       lastStat = ms;
@@ -1516,6 +1570,7 @@ static void secondTick() {
     }
   }
   if (lonFlushNow && WiFi.status() == WL_CONNECTED) { lonFlushNow = false; lonelyFlush(); }
+  if (kelFlushNow && WiFi.status() == WL_CONNECTED) { kelFlushNow = false; keluhanFlush(); }
   static uint32_t lastFb = 0;
   static time_t lonPushed = -1;
   if (FIREBASE_URL[0] && WiFi.status() == WL_CONNECTED && (ms - lastFb > 20000 || lonPushed != lonAt)) {
@@ -1597,11 +1652,26 @@ static void handleTouch() {
   else if (e.g == G_TAP) onTap(e.x, e.y);
 }
 
+// Tombol BOOT: klik singkat (dilepas < 2 dtk) = ganti halaman / tutup overlay.
+//              tahan 2 dtk = buka halaman Kondisi dan ukur ulang BPM, SpO2, suhu.
+#define BOOT_HOLD_MS 2000
 static void handleButton() {
-  static bool prev = true; static uint32_t t = 0;
+  static bool prev = true, held = false; static uint32_t t0 = 0, last = 0;
   bool v = digitalRead(PIN_BTN_BOOT);
-  if (!v && prev && millis() - t > 250) {
-    t = millis();
+  uint32_t ms = millis();
+  if (!v && prev) { t0 = ms; held = false; }
+  if (!v && !held && ms - t0 >= BOOT_HOLD_MS) {
+    held = true;
+    if (ov == OV_NONE || ov == OV_TOAST) {
+      wakeScreen();
+      if (ov == OV_TOAST) clearOverlay();
+      if (page != 2) { page = 2; fullRedraw = true; }
+      vit::d.reqNow = true;                     // diabaikan bila sedang mengukur
+      Serial.println("[BOOT] tahan 2 dtk -> ukur ulang");
+    }
+  }
+  if (v && !prev && !held && ms - t0 > 30 && ms - last > 250) {
+    last = ms;
     bool wasOff = !screenOn || screenDim; wakeScreen();
     if (!wasOff) { if (ov != OV_NONE) clearOverlay(); else { page = (page + 1) % NPAGE; fullRedraw = true; } }
   }
@@ -1742,18 +1812,15 @@ static bool splashLogo() {
     memcpy(fb, spl_bg, sizeof spl_bg);
     // lapisan logo: (lapisan, mulai ms, lama ms, zoom awal /256, dy awal)  = layer() di ui.cpp
     struct { uint8_t i; uint16_t d, ms; uint16_t z0; int8_t dy; } A[] = {
-      {SPL_SHIELD, 0, 400, 190, 0}, {SPL_LUNGS, 250, 400, 140, 0},
-      {SPL_PILL_T, 650, 250, 0, -34}, {SPL_PILL_B, 650, 250, 0, 34},          // dua belahan kapsul menyatu
-      {SPL_DOT, 1050, 300, 60, 0}, {SPL_ARC1, 1200, 300, 0, 0}, {SPL_ARC2, 1350, 300, 0, 0}};
+      {SPL_ARCH, 0, 450, 190, 0}, {SPL_INNER, 550, 300, 0, 34}};             // kaki A membesar, bentuk dalam memantul naik
     for (auto& a : A) {
       if (t < a.d) continue;
       float u = (float)(t - a.d);
       int opa = (int)(255 * eOut(u / a.ms));
       float z = a.z0 ? (a.z0 + (256 - a.z0) * eOver(u / (a.ms + 250))) / 256.0f : 1.0f;
       int dy = a.dy ? (int)(a.dy * (1 - eBounce(u / (a.ms + 350)))) : 0;
-      if (a.i == SPL_ARC1 || a.i == SPL_ARC2) {                               // sinyal berdenyut terus
-        uint32_t ps = a.i == SPL_ARC1 ? 1700 : 1950;
-        if (t >= ps) { float ph = fmodf((t - ps) / 800.0f, 2.0f); float k = eInOut(ph < 1 ? ph : 2 - ph); opa = (int)(255 - 185 * k); }
+      if (a.i == SPL_INNER && t >= 1700) {                                    // berdenyut terus selama memuat
+        float ph = fmodf((t - 1700) / 900.0f, 2.0f); float k = eInOut(ph < 1 ? ph : 2 - ph); opa = (int)(255 - 145 * k);
       }
       splLayer(fb, SPL[a.i], opa, z, (int)(dy * 1.1f));
     }
@@ -1798,6 +1865,9 @@ void setup() {
   digitalWrite(PIN_BAT_EN, HIGH);                // wajib agar jam menyala dari baterai
   pinMode(PIN_BTN_BOOT, INPUT_PULLUP);
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);   // USB tercolok tapi log tidak dibaca: jangan menahan program (layar sentuh jadi lambat)
+#endif
   bootMs = millis();
   setenv("TZ", "WIB-7", 1); tzset();
 #if PIN_HAPTIC >= 0

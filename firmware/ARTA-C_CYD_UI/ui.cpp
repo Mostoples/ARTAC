@@ -38,9 +38,9 @@ static bool ppg_menu = false;    // PPG dibuka dari menu (geser), bukan bagian a
 
 // objek dinamis (diisi ulang oleh ui_refresh)
 static lv_obj_t *l_clock, *l_temp, *l_hum, *l_batt, *l_next, *l_minutes, *l_caps, *l_day, *l_dayof, *l_left, *l_week;
-static lv_obj_t *arc_next, *l_alarm_cd, *arc_face, *l_face, *l_hr, *l_spo2, *l_bp, *l_glu, *chart;
+static lv_obj_t *arc_next, *l_alarm_cd, *arc_face, *l_face, *l_hr, *l_spo2, *l_hrv, *l_glu, *chart;
 static lv_chart_series_t *ser;
-static lv_obj_t *l_disp, *bar_disp, *cells[28], *l_done1, *l_done2, *l_bp_t, *l_glu_t, *l_disp_msg;
+static lv_obj_t *l_disp, *bar_disp, *cells[28], *l_done1, *l_done2, *l_hrv_t, *l_glu_t, *l_disp_msg;
 
 #define TX(en, id) (S.lang_id ? (id) : (en))
 
@@ -296,15 +296,9 @@ static lv_obj_t *layer(lv_obj_t *p, const lv_img_dsc_t *src, int x, int y, int d
 }
 
 static void build_boot(lv_obj_t *s) {
-  layer(s, &lg_shield, LG_SHIELD_X, LG_SHIELD_Y, 0, 400, 190, 0);
-  layer(s, &lg_lungs, LG_LUNGS_X, LG_LUNGS_Y, 250, 400, 140, 0);
-  layer(s, &lg_pill_t, LG_PILL_T_X, LG_PILL_T_Y, 650, 250, 0, -34);   // dua belahan kapsul menyatu
-  layer(s, &lg_pill_b, LG_PILL_B_X, LG_PILL_B_Y, 650, 250, 0, 34);
-  layer(s, &lg_dot, LG_DOT_X, LG_DOT_Y, 1050, 300, 60, 0);
-  lv_obj_t *a1 = layer(s, &lg_arc1, LG_ARC1_X, LG_ARC1_Y, 1200, 300, 0, 0);
-  lv_obj_t *a2 = layer(s, &lg_arc2, LG_ARC2_X, LG_ARC2_Y, 1350, 300, 0, 0);
-  anim(a1, a_pulse, 255, 70, 800, 1700, lv_anim_path_ease_in_out, true);   // sinyal berdenyut terus
-  anim(a2, a_pulse, 255, 70, 800, 1950, lv_anim_path_ease_in_out, true);
+  layer(s, &lg_arch, LG_ARCH_X, LG_ARCH_Y, 0, 450, 190, 0);              // kaki huruf A membesar dari tengah
+  lv_obj_t *in = layer(s, &lg_inner, LG_INNER_X, LG_INNER_Y, 550, 300, 0, 34);   // bentuk dalam memantul naik
+  anim(in, a_pulse, 255, 110, 900, 1700, lv_anim_path_ease_in_out, true);  // berdenyut terus selama memuat
   struct { const lv_img_dsc_t *d; int x, y; } ch[] = {
     { &lg_ch_a1, LG_CH_A1_X, LG_CH_A1_Y }, { &lg_ch_r, LG_CH_R_X, LG_CH_R_Y }, { &lg_ch_t, LG_CH_T_X, LG_CH_T_Y },
     { &lg_ch_a2, LG_CH_A2_X, LG_CH_A2_Y }, { &lg_ch_d, LG_CH_D_X, LG_CH_D_Y }, { &lg_ch_c, LG_CH_C_X, LG_CH_C_Y } };
@@ -476,17 +470,15 @@ static void build_ppg(lv_obj_t *s) {
   chip(c1, 10, 8, "SpO2", C_BLUE);
   l_spo2 = label(c1, 10, 26, "", &pj_800_30, C_INK);
   label(c1, 10, 64, TX("* normal", "* normal"), &pj_700_9, C_OK);
-  lv_obj_t *c2 = card(s, 112, 136, 96, 94, false);
-  chip(c2, 10, 8, TX("BLOOD PRESS.", "TENSI"), C_BLUE);
-  l_bp = label(c2, 10, 28, "", &pj_800_22, C_INK);
-  l_bp_t = label(c2, 10, 62, "", &pj_600_10, C_INK2);
+  lv_obj_t *c2 = card(s, 112, 136, 96, 94, false);        // HRV dari selang antar denyut (RMSSD besar, SDNN & pNN50 kecil)
+  chip(c2, 10, 8, "HRV (ms)", C_BLUE);
+  l_hrv = label(c2, 10, 26, "", &pj_800_22, C_INK);
+  l_hrv_t = label(c2, 10, 56, "", &pj_600_10, C_INK2);
   lv_obj_t *c3 = card(s, 214, 136, 96, 94, false);
   chip(c3, 10, 8, TX("GLUCOSE", "GULA DARAH"), C_BLUE);
   l_glu = label(c3, 10, 28, "", &pj_800_22, C_INK);
   l_glu_t = label(c3, 10, 62, "", &pj_600_10, C_INK2);
   if (ppg_menu) {                       // hanya dari menu: saat alur minum obat tidak boleh pindah layar
-    lv_obj_add_flag(c2, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(c2, open_input, LV_EVENT_CLICKED, (void *)1);
     lv_obj_add_flag(c3, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(c3, open_input, LV_EVENT_CLICKED, NULL);
   }
@@ -591,36 +583,29 @@ static void menu_item(lv_obj_t *s, int y, const char *judul, const char *isi, ui
 
 static void build_menu(lv_obj_t *s) {
   topbar(s, NULL, C_INK2, "Menu");
-  menu_item(s, 32, TX("Health", "Kesehatan"), TX("Heart rate, blood pressure, glucose", "Detak jantung, tensi, gula darah"), UI_ACT_OPEN_HEALTH);
+  menu_item(s, 32, TX("Health", "Kesehatan"), TX("Heart rate, SpO2, HRV, glucose", "Detak jantung, SpO2, HRV, gula darah"), UI_ACT_OPEN_HEALTH);
   menu_item(s, 94, TX("Refill blister", "Isi ulang blister"), TX("For the PMO", "Untuk PMO"), UI_ACT_OPEN_REFILL);
   menu_item(s, 156, TX("Settings", "Pengaturan"), TX("Language, Wi-Fi, dispenser mode", "Bahasa, Wi-Fi, mode dispenser"), UI_ACT_OPEN_SETTINGS);
   lv_obj_t *h = label(s, 0, 0, TX("Swipe right to go back", "Geser kanan untuk kembali"), &pj_600_10, C_MUT);
   lv_obj_align(h, LV_ALIGN_BOTTOM_MID, 0, -6);
 }
 
-// ---- isi tensi / gula darah dari alat ukur asli ----
-static bool input_bp = true;        // true = tensi, false = gula darah
-static int in_val[2];
-static lv_obj_t *in_lbl[2];
-static const int IN_MIN[3] = {60, 40, 20}, IN_MAX[3] = {250, 150, 600};   // sistolik, diastolik, gula
+// ---- isi gula darah dari glukometer ----
+static int in_val;
+static lv_obj_t *in_lbl;
+static const int IN_MIN = 20, IN_MAX = 600;   // mg/dL
 
 static void in_step(lv_event_t *e) {
   if (ui_swiped) return;
-  int code = (int)(intptr_t)lv_event_get_user_data(e);        // +-1 baris 0, +-2 baris 1
-  int baris = abs(code) - 1, arah = code > 0 ? 1 : -1, batas = input_bp ? baris : 2;
+  int arah = (int)(intptr_t)lv_event_get_user_data(e);        // +1 / -1
   int langkah = lv_event_get_code(e) == LV_EVENT_LONG_PRESSED_REPEAT ? 5 : 1;   // ditahan: lompat 5
-  in_val[baris] = LV_CLAMP(IN_MIN[batas], in_val[baris] + arah * langkah, IN_MAX[batas]);
-  lv_label_set_text_fmt(in_lbl[baris], "%d", in_val[baris]);
+  in_val = LV_CLAMP(IN_MIN, in_val + arah * langkah, IN_MAX);
+  lv_label_set_text_fmt(in_lbl, "%d", in_val);
 }
 
 static void in_save(lv_event_t *) {
   if (ui_swiped) return;
-  if (input_bp) {
-    if (in_val[1] >= in_val[0]) { ui_toast(TX("Lower number must be smaller", "Angka bawah harus lebih kecil")); return; }
-    S.bp_sys = in_val[0]; S.bp_dia = in_val[1]; S.bp_time[0] = 0;
-  } else {
-    S.glucose = in_val[0]; S.glu_time[0] = 0;
-  }
+  S.glucose = in_val; S.glu_time[0] = 0;
   if (act_cb) act_cb(UI_ACT_SAVE_VITAL);      // aplikasi mencatat waktu & menyimpan
   ppg_menu = true; ui_show(UI_PPG);
 }
@@ -630,34 +615,26 @@ static void in_cancel(lv_event_t *) {
   ppg_menu = true; ui_show(UI_PPG);
 }
 
-static void in_row(lv_obj_t *s, int baris, int y, const char *nama) {
+static void in_row(lv_obj_t *s, int y, const char *nama) {
   label(s, 12, y + 15, nama, &pj_700_13, C_INK2);
   for (int arah = -1; arah <= 1; arah += 2) {
     lv_obj_t *b = button(s, arah < 0 ? 112 : 256, y, 52, 48, arah < 0 ? "-" : "+", (ui_action_t)-1, 0);
     lv_obj_remove_event_cb(b, on_btn);
-    void *u = (void *)(intptr_t)(arah * (baris + 1));
+    void *u = (void *)(intptr_t)arah;
     lv_obj_add_event_cb(b, in_step, LV_EVENT_SHORT_CLICKED, u);
     lv_obj_add_event_cb(b, in_step, LV_EVENT_LONG_PRESSED_REPEAT, u);
   }
-  in_lbl[baris] = label(s, 164, y + 6, "", &pj_800_30, C_INK);
-  lv_obj_set_width(in_lbl[baris], 92);
-  lv_obj_set_style_text_align(in_lbl[baris], LV_TEXT_ALIGN_CENTER, 0);
-  lv_label_set_text_fmt(in_lbl[baris], "%d", in_val[baris]);
+  in_lbl = label(s, 164, y + 6, "", &pj_800_30, C_INK);
+  lv_obj_set_width(in_lbl, 92);
+  lv_obj_set_style_text_align(in_lbl, LV_TEXT_ALIGN_CENTER, 0);
+  lv_label_set_text_fmt(in_lbl, "%d", in_val);
 }
 
 static void build_input(lv_obj_t *s) {
-  topbar(s, NULL, C_INK2, input_bp ? TX("Blood pressure (mmHg)", "Tensi (mmHg)") : TX("Glucose (mg/dL)", "Gula darah (mg/dL)"));
-  if (input_bp) {
-    in_val[0] = S.bp_sys ? S.bp_sys : 120; in_val[1] = S.bp_dia ? S.bp_dia : 80;
-    in_row(s, 0, 40, TX("Upper (SYS)", "Atas (SYS)"));
-    in_row(s, 1, 100, TX("Lower (DIA)", "Bawah (DIA)"));
-  } else {
-    in_val[0] = S.glucose ? S.glucose : 100;
-    in_row(s, 0, 70, TX("Reading", "Hasil"));
-  }
-  label(s, 12, 162, input_bp ? TX("Type the number shown on your BP monitor.", "Isi angka yang tampil di tensimeter.")
-                             : TX("Type the number shown on your glucometer.", "Isi angka yang tampil di glukometer."),
-        &pj_600_10, C_MUT);
+  topbar(s, NULL, C_INK2, TX("Glucose (mg/dL)", "Gula darah (mg/dL)"));
+  in_val = S.glucose ? S.glucose : 100;
+  in_row(s, 70, TX("Reading", "Hasil"));
+  label(s, 12, 162, TX("Type the number shown on your glucometer.", "Isi angka yang tampil di glukometer."), &pj_600_10, C_MUT);
   lv_obj_t *x = button(s, 12, 188, 130, 40, TX("Cancel", "Batal"), (ui_action_t)-1, 1);
   lv_obj_remove_event_cb(x, on_btn);
   lv_obj_add_event_cb(x, in_cancel, LV_EVENT_CLICKED, NULL);
@@ -666,18 +643,17 @@ static void build_input(lv_obj_t *s) {
   lv_obj_add_event_cb(ok, in_save, LV_EVENT_CLICKED, NULL);
 }
 
-static void open_input(lv_event_t *e) {
+static void open_input(lv_event_t *) {
   if (ui_swiped) return;
-  input_bp = lv_event_get_user_data(e) != NULL;
   ui_show(UI_INPUT);
 }
 
 // ------------------------------------------------------------------ API
 static void clear_refs(void) {
   l_clock = l_temp = l_hum = l_batt = l_next = l_minutes = l_caps = l_day = l_dayof = l_left = l_week = NULL;
-  arc_next = l_alarm_cd = arc_face = l_face = l_hr = l_spo2 = l_bp = l_glu = chart = NULL;
+  arc_next = l_alarm_cd = arc_face = l_face = l_hr = l_spo2 = l_hrv = l_glu = chart = NULL;
   ser = NULL;
-  l_disp = bar_disp = l_done1 = l_done2 = l_bp_t = l_glu_t = l_disp_msg = NULL;
+  l_disp = bar_disp = l_done1 = l_done2 = l_hrv_t = l_glu_t = l_disp_msg = NULL;
   memset(cells, 0, sizeof cells);
 }
 
@@ -703,6 +679,10 @@ void ui_swipe(ui_swipe_t dir) { lv_async_call(swipe_do, (void *)(intptr_t)dir); 
 
 void ui_show(ui_screen_t s) {
   if (s != UI_PPG && s != UI_INPUT) ppg_menu = false;
+  if (s == UI_PPG && cur != UI_PPG && cur != UI_INPUT) {      // halaman baru dibuka: mulai dari nol, bukan sisa pengukuran lama
+    S.hr = 0; S.spo2 = 0; S.finger = false;
+    S.hrv = false; S.rmssd = S.sdnn = S.pnn50 = 0;
+  }
   styles();
   clear_refs();
   const lv_img_dsc_t *bg = s == UI_MISSED ? &bg_red : (s == UI_DONE ? &bg_green : &bg_blue);
@@ -793,9 +773,9 @@ void ui_refresh(void) {
   if (S.hr > 0) set(l_hr, "%d", S.hr); else set(l_hr, "--");          // 0 = belum ada jari
   if (S.spo2 > 0) set(l_spo2, "%d%%", S.spo2); else set(l_spo2, "--");
   const char *kosong = ppg_menu ? TX("tap to enter", "ketuk untuk isi") : TX("no data", "belum diisi");
-  if (S.bp_sys) set(l_bp, "%d/%d", S.bp_sys, S.bp_dia); else set(l_bp, "--");
+  if (S.hrv) { set(l_hrv, "%d", S.rmssd); set(l_hrv_t, "SDNN %d\npNN50 %d%%", S.sdnn, S.pnn50); }
+  else { set(l_hrv, "--"); set(l_hrv_t, "%s", S.finger ? TX("measuring...", "mengukur...") : "RMSSD"); }
   if (S.glucose) set(l_glu, "%d", S.glucose); else set(l_glu, "--");
-  set(l_bp_t, "%s", !S.bp_sys ? kosong : S.bp_time[0] ? S.bp_time : "mmHg");
   set(l_glu_t, "%s", !S.glucose ? kosong : S.glu_time[0] ? S.glu_time : "mg/dL");
   set(l_disp, TX("%d of %d", "%d dari %d"), S.disp_i, S.disp_n);
   set(l_disp_msg, "%s", S.disp_i < S.disp_n ? TX("Pushing the caplet out...", "Mengeluarkan kaplet...")

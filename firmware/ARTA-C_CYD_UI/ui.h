@@ -26,8 +26,10 @@ typedef struct {
   int alarm_left_s;       // hitung mundur respon
   int face_progress;      // 0..100
   int hr, spo2;
-  int bp_sys, bp_dia, glucose;   // diisi manual dari tensimeter / glukometer; 0 = belum ada
-  char bp_time[12], glu_time[12];   // waktu pengisian "HH:MM dd/mm"
+  int rmssd, sdnn, pnn50;        // HRV (ms, ms, %), berlaku bila hrv = true
+  bool hrv;
+  int glucose;                   // diisi manual dari glukometer; 0 = belum ada
+  char glu_time[12];             // waktu pengisian "HH:MM dd/mm"
   bool finger;
   int disp_i, disp_n, blister_row;
   uint32_t taken_mask;    // bit (row*4+col) = kantong sudah kosong

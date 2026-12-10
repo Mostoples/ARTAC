@@ -2,6 +2,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <time.h>
 
 // Waktu lokal tanpa menunggu; false bila jam belum sinkron. Pengganti getLocalTime(t, 0),
@@ -33,7 +34,8 @@ void disp_init(void);                      // panggil paling awal di setup()
 void disp_tick(void);                      // panggil di loop(), tidak memblokir lama
 void disp_cmd(const char *cmd);            // "MODE,A" | "MODE,M" | "DISP" | "TAKE" | "RESET" | "EJECT"
 void disp_status(disp_status_t *out);
-bool disp_uji(int kolom, float sudut);     // uji servo horizontal: sudut 60..120, atau kolom fisik 2..4, atau 0 0 = sapu semua
+bool disp_uji(char servo, int nomor, float sudut, bool adaSudut);   // uji kalibrasi 'h'/'v'/'p', lihat dispenser.cpp
+void disp_posisi(char *buf, size_t n);     // sudut servo sekarang (JSON) untuk /posisi
 int  disp_kolom_fisik(int kantong);        // kolom blister fisik 1..4 untuk kantong 0..TOTAL_OBAT-1
 
 // disediakan link.cpp

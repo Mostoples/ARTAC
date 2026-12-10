@@ -4,6 +4,7 @@
 //   servo pelatuk    (dorong kaplet)         -> IO1 / TX (P1/P5)
 // IO1 = TX UART0, jadi sketch ini TIDAK BOLEH memakai Serial.
 #include "dispenser.h"
+#include "audio.h"
 #include <Arduino.h>
 #include <Preferences.h>
 #include <time.h>
@@ -14,6 +15,13 @@
 #define PIN_HORIZONTAL  22
 #define PIN_PELATUK     1
 
+// ================= tahap pengembangan =================
+// 1 = hanya servo vertical yang dipasang. Tiap dosis wadah naik LANGKAH_DEV_DEG (0, 30, ... 180), lalu dosis
+//     berikutnya kembali ke 0. Horizontal & pelatuk tidak diberi sinyal. 0 = mekanisme lengkap (3 servo).
+#define HANYA_VERTIKAL  1
+static const float LANGKAH_DEV_DEG = 30.0f;
+static const int   POSISI_DEV = (int)(180.0f / LANGKAH_DEV_DEG) + 1;   // 0..180 = 7 posisi
+
 // ================= KALIBRASI (WAJIB diuji di alat) =================
 static const float BARIS1_DEG     = 17.2f;     // servo vertical di baris 1
 static const float DEG_PER_BARIS  = 19.6f;     // baris 7 = 134,8 derajat
@@ -21,7 +29,7 @@ static const float KELUAR_DEG     = 0.0f;      // posisi masuk/keluar wadah (isi
 // Urutan pemakaian kolom tiap baris: kolom fisik 2 -> 3 -> 4, lalu baris berikutnya kembali ke kolom 2
 // (kolom 1 tidak terjangkau). Urutan naik dipakai karena gerak 4 -> 3 tidak pernah sampai tepat.
 static const int   KOLOM_FISIK[KOLOM] = {2, 3, 4};
-static const float KOLOM_DEG[KOLOM]   = {79.0f, 96.5f, 111.0f};   // sudut horizontal kolom 2 / 3 / 4 (hasil kalibrasi)
+static const float KOLOM_DEG[KOLOM]   = {79.0f, 90.0f, 100.0f};   // sudut horizontal kolom 2 / 3 / 4 (hasil kalibrasi)
 static const float PELATUK_NAIK   = 0.0f;
 static const float PELATUK_TEMBUS = 180.0f;
 static const int   SERVO_MIN_US   = 500;       // MG90S: 500 us = 0 derajat, 2400 us = 180
@@ -51,6 +59,7 @@ static Sumbu sv = {PIN_VERTIKAL, 0, 0, DERAJAT_MAKS_LAIN}, sh = {PIN_HORIZONTAL,
              sp = {PIN_PELATUK, 0, 0, DERAJAT_MAKS_LAIN};
 
 static void tulis(Sumbu &s) {
+  if (HANYA_VERTIKAL && s.pin != PIN_VERTIKAL) return;           // servo lain belum dipasang
   float us = SERVO_MIN_US + constrain(s.pos, 0.0f, 180.0f) / 180.0f * (SERVO_MAX_US - SERVO_MIN_US);
   ledcWrite(s.pin, (uint32_t)(us * 16384.0f / 20000.0f));      // 50 Hz, 14 bit
 }
@@ -91,7 +100,10 @@ static uint32_t tLangkah = 0, watchId = 0, tCamAda = 0;
 static int kantong = 0;
 static float parkirDeg = 0;
 
-static float sudutBaris(int p) { return BARIS1_DEG + (p / KOLOM) * DEG_PER_BARIS; }
+static float sudutBaris(int p) {
+  if (HANYA_VERTIKAL) return (p % POSISI_DEV) * LANGKAH_DEV_DEG;   // 0, 30, ... 180, lalu kembali 0
+  return BARIS1_DEG + (p / KOLOM) * DEG_PER_BARIS;
+}
 static float sudutKolom(int p) { return KOLOM_DEG[p % KOLOM]; }
 int disp_kolom_fisik(int p) { return KOLOM_FISIK[p % KOLOM]; }
 static void ke(Langkah l) { langkah = l; tLangkah = millis(); }
@@ -111,11 +123,12 @@ static uint32_t kunciJendela() {
 
 static bool mulai() {
   if (langkah != DIAM)     { link_msg("Sedang bekerja"); return false; }
-  if (used >= TOTAL_OBAT)  { link_msg("Blister habis"); link_bip(10); return false; }
+  if (used >= TOTAL_OBAT)  { link_msg("Blister habis"); link_bip(10); audio_play(AU_HABIS); return false; }
   uint32_t k = kunciJendela();
   if (k && k == doseDone)  { link_msg("Dosis jadwal ini sudah keluar"); return false; }
   if (k) { doseDone = k; prefs.putUInt("dosis", doseDone); }
   kantong = used;
+  if (HANYA_VERTIKAL) { sv.target = sudutBaris(kantong + 1); ke(VERTIKAL); return true; }
   sp.target = PELATUK_NAIK;
   ke(TARIK);
   return true;
@@ -142,21 +155,41 @@ void disp_cmd(const char *c) {
   }
 }
 
-// Uji kalibrasi: kereta berhenti di kolom 2, 3, 4 lalu kembali. Pelatuk tetap naik, vertical diam.
+// Uji kalibrasi lewat /uji (lihat ../uji_servo.sh). Hanya saat alat diam; pelatuk selalu dinaikkan dulu,
+// kecuali saat pelatuk sendiri yang diuji.
+//   'h' horizontal : kolom fisik 2..4, sudut 60..120, atau 0 tanpa sudut = sapu kolom 2,3,4 lalu kembali
+//   'v' vertical   : baris 1..7, sudut 0..150, atau 0 tanpa sudut = kembali ke baris kantong berikutnya
+//   'p' pelatuk    : sudut 0..180 (wadah & kereta diam)
 static const uint32_t UJI_TAHAN_MS = 3000;
-static int ujiKe = 0;                  // 0..KOLOM-1 = urutan kolom (2,3,4), KOLOM = kembali ke kolom semula
+static int ujiKe = 0;                  // 0..KOLOM-1 = urutan sapu kolom (2,3,4), KOLOM = selesai setelah sampai
 
-bool disp_uji(int kolom, float sudut) {
+bool disp_uji(char servo, int nomor, float sudut, bool adaSudut) {
   if (langkah != DIAM) return false;
-  int idx = -1;                                // kolom fisik (2..4) -> urutan di KOLOM_DEG
-  for (int i = 0; i < KOLOM; i++) if (KOLOM_FISIK[i] == kolom) idx = i;
-  bool satu = idx >= 0;                        // satu kolom: pindah ke sana lalu diam
-  bool bebas = sudut >= 60 && sudut <= 120;    // sudut langsung, dibatasi agar tuas tidak mentok
-  if (kolom && !satu && !bebas) return false;  // kolom 1 / di luar jangkauan
-  ujiKe = satu || bebas ? KOLOM : 0;
-  sp.target = PELATUK_NAIK; sh.target = bebas ? sudut : sudutKolom(satu ? idx : 0);
+  ujiKe = KOLOM;
+  if (servo == 'h') {
+    int idx = -1;                              // kolom fisik (2..4) -> urutan di KOLOM_DEG
+    for (int i = 0; i < KOLOM; i++) if (KOLOM_FISIK[i] == nomor) idx = i;
+    if (adaSudut) { if (sudut < 60 || sudut > 120) return false; sh.target = sudut; }   // batas agar tuas tidak mentok
+    else if (idx >= 0) sh.target = sudutKolom(idx);
+    else if (nomor == 0) { ujiKe = 0; sh.target = sudutKolom(0); }
+    else return false;                         // kolom 1 / di luar jangkauan
+    sp.target = PELATUK_NAIK;
+  } else if (servo == 'v') {
+    if (adaSudut) { if (sudut < 0 || sudut > 150) return false; sv.target = sudut; }
+    else if (nomor >= 1 && nomor <= BARIS) sv.target = sudutBaris((nomor - 1) * KOLOM);
+    else if (nomor == 0) sv.target = used < TOTAL_OBAT ? sudutBaris(used) : KELUAR_DEG;
+    else return false;
+    sp.target = PELATUK_NAIK;
+  } else if (servo == 'p') {
+    if (!adaSudut || sudut < 0 || sudut > 180) return false;
+    sp.target = sudut;
+  } else return false;
   ke(UJI);
   return true;
+}
+
+void disp_posisi(char *buf, size_t n) {
+  snprintf(buf, n, "{\"v\":%.1f,\"h\":%.1f,\"p\":%.1f,\"kantong\":%d}\n", sv.pos, sh.pos, sp.pos, used);
 }
 
 static void selesai(bool diminum) {
@@ -171,7 +204,11 @@ void disp_tick(void) {
   switch (langkah) {
     case DIAM: break;
     case TARIK:      if (gerak(sp)) { sv.target = sudutBaris(kantong); ke(VERTIKAL); } break;
-    case VERTIKAL:   if (gerak(sv)) { sh.target = sudutKolom(kantong); ke(HORIZONTAL); } break;
+    case VERTIKAL:
+      if (!gerak(sv)) break;
+      if (HANYA_VERTIKAL) { used = kantong + 1; simpan(); ke(TAHAN); }   // langsung ke verifikasi setelah TAHAN
+      else { sh.target = sudutKolom(kantong); ke(HORIZONTAL); }
+      break;
     case HORIZONTAL: if (gerak(sh)) ke(JEDA); break;
     case JEDA:
       if (millis() - tLangkah >= JEDA_POSISI_MS) {
@@ -198,8 +235,9 @@ void disp_tick(void) {
       else if (millis() - tLangkah > TUNGGU_VERIFIKASI_MS) { link_msg("Verifikasi terlalu lama"); selesai(false); }
       break;
     }
-    case UJI:
-      if (!gerak(sp) || !gerak(sh)) { tLangkah = millis(); break; }
+    case UJI:                                  // pelatuk sampai dulu, baru wadah & kereta
+      if (!gerak(sp)) { tLangkah = millis(); break; }
+      if (!gerak(sv) | !gerak(sh)) { tLangkah = millis(); break; }   // | : keduanya tetap digerakkan
       if (ujiKe >= KOLOM) ke(DIAM);
       else if (millis() - tLangkah >= UJI_TAHAN_MS) {
         ujiKe++;
@@ -215,14 +253,15 @@ void disp_tick(void) {
     }
   }
 
-  // jadwal otomatis
+  // Jadwal TIDAK mengeluarkan kaplet sendiri: link.cpp membunyikan alarm, kaplet keluar setelah pasien
+  // merespons (ketuk "Saya siap" / jari di MAX30102) dan lolos cek kesehatan (PPG). Di sini hanya
+  // pemberitahuan blister habis saat jadwal tiba.
   static uint32_t tCek = 0;
-  if (mode == 'A' && langkah == DIAM && millis() - tCek > 1000) {
+  if (langkah == DIAM && millis() - tCek > 1000) {
     tCek = millis();
     uint32_t k = kunciJendela();
-    if (k && k != doseDone) {
-      if (used < TOTAL_OBAT) { link_bip(5); mulai(); }
-      else { doseDone = k; prefs.putUInt("dosis", doseDone); link_msg("Blister habis"); link_bip(10); }
+    if (k && k != doseDone && used >= TOTAL_OBAT) {
+      doseDone = k; prefs.putUInt("dosis", doseDone); link_msg("Blister habis"); link_bip(10); audio_play(AU_HABIS);
     }
   }
 }
@@ -258,9 +297,12 @@ void disp_status(disp_status_t *o) {
 
 void disp_init(void) {
   // pelatuk dipasang & dinaikkan lebih dulu supaya tidak menyangkut saat sumbu lain bergerak
-  ledcAttach(PIN_PELATUK, 50, 14);
-  sp.pos = sp.target = PELATUK_NAIK; tulis(sp);
-  delay(500);
+  if (!HANYA_VERTIKAL) {
+    ledcAttach(PIN_PELATUK, 50, 14);
+    sp.pos = sp.target = PELATUK_NAIK; tulis(sp);
+    delay(500);
+  }
+  sp.pos = sp.target = PELATUK_NAIK;
 
   prefs.begin("arta", false);
   used  = constrain(prefs.getInt("idx", 0), 0, TOTAL_OBAT);
@@ -271,7 +313,9 @@ void disp_init(void) {
   // wadah kembali ke baris kantong berikutnya (bila habis: posisi isi ulang)
   ledcAttach(PIN_VERTIKAL, 50, 14);
   sv.pos = sv.target = used < TOTAL_OBAT ? sudutBaris(used) : KELUAR_DEG; tulis(sv);
+  sh.pos = sh.target = sudutKolom(used < TOTAL_OBAT ? used : 0);
+  if (HANYA_VERTIKAL) return;
   delay(400);
   ledcAttach(PIN_HORIZONTAL, 50, 14);
-  sh.pos = sh.target = sudutKolom(used < TOTAL_OBAT ? used : 0); tulis(sh);
+  tulis(sh);
 }

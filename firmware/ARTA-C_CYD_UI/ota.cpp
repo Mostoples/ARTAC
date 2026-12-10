@@ -1,5 +1,6 @@
 // Lihat ota.h. ArduinoOTA dijalankan dari loop() agar layar boleh digambar langsung dari callback-nya.
 #include "ota.h"
+#include "audio.h"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <ArduinoOTA.h>
@@ -10,7 +11,7 @@
 #include "dispenser.h"
 
 static lv_obj_t *box, *label, *bar;
-static WebServer web(80);                           // diagnosis /status & uji servo /uji
+static WebServer web(80);                           // diagnosis /status, uji servo /uji, /posisi
 
 static void show(const char *text, int pct) {
   if (!box) {                                       // layar penutup di atas UI
@@ -57,10 +58,23 @@ static void begin_ota(void) {
   });
   ArduinoOTA.begin();
   web.on("/status", []() { char b[256]; link_diag(b, sizeof b); web.send(200, "application/json", b); });
-  web.on("/uji", []() {
-    bool ok = disp_uji(web.arg("kolom").toInt(), web.arg("sudut").toFloat());   // argumen kosong -> 0
-    web.send(ok ? 200 : 409, "text/plain", ok ? "servo horizontal bergerak\n" : "ditolak: alat sedang bekerja, atau kolom bukan 2-4\n");
+  web.on("/uji", []() {                            // ?servo=h|v|p (bawaan h) & kolom= / baris= / sudut=
+    String sv = web.arg("servo");
+    char servo = sv.length() ? sv[0] : 'h';
+    int nomor = web.arg(servo == 'v' ? "baris" : "kolom").toInt();   // argumen kosong -> 0
+    bool ok = disp_uji(servo, nomor, web.arg("sudut").toFloat(), web.hasArg("sudut"));
+    char b[96];
+    if (ok) { disp_posisi(b, sizeof b); web.send(200, "text/plain", "bergerak, posisi sebelumnya " + String(b)); }
+    else web.send(409, "text/plain", "ditolak: alat sedang bekerja, atau nilai di luar batas (h: kolom 2-4 / sudut 60-120, v: baris 1-7 / sudut 0-150, p: sudut 0-180)\n");
   });
+  web.on("/audio", []() {                          // ?f=1..6 putar klip, &vol=0..30, ?stop=1
+    if (web.hasArg("vol")) audio_volume(web.arg("vol").toInt());
+    if (web.hasArg("stop")) audio_stop();
+    else if (web.hasArg("f")) audio_play((audio_klip_t)web.arg("f").toInt());
+    char b[48]; snprintf(b, sizeof b, "{\"vol\":%u,\"busy\":%d}\n", audio_get_volume(), (int)audio_busy());
+    web.send(200, "application/json", b);
+  });
+  web.on("/posisi", []() { char b[96]; disp_posisi(b, sizeof b); web.send(200, "application/json", b); });
   web.begin();
 }
 

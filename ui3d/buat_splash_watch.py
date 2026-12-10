@@ -3,27 +3,24 @@ logo ARTA-C dirakit per lapisan di atas latar gradien biru, lalu subjudul, bilah
 
   python buat_splash_watch.py   ->  firmware/Smartwatch/splash_logo.h   (+ pratinjau _splash_watch.png)
 
-Lapisan logo diambil dengan cara yang sama seperti buat_logo_lvgl.py (komponen terhubung dari
-'Connected Lung Shield Logo.png'); tata letak = tata letak CYD (320x240) diskalakan K lalu digeser.
+Lapisan logo = buat_logo_lvgl.layers() (logo 'ARTA-C Logo.png' + huruf ARTA-C);
+tata letak = tata letak CYD (320x240) diskalakan K lalu digeser.
 Format: RGB565 native (uint16) + alpha 8-bit terpisah, siap dicampur ke framebuffer Arduino_Canvas.
 """
 import pathlib
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from scipy import ndimage as ndi
 
 from buat_aset_lvgl import BGS, radial
-from buat_logo_lvgl import LAYERS, SRC, SRC_CX, SRC_TOP
+from buat_logo_lvgl import layers as logo_layers_cyd
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE.parent / "firmware" / "Smartwatch" / "splash_logo.h"
 W, H = 240, 280
 K = 1.1                       # skala tata letak CYD -> jam
-S = 0.145 * K                 # skala gambar sumber -> piksel jam
 CX = 120                      # tengah horizontal logo
 OFF_Y = 22                    # y_jam = OFF_Y + y_cyd * K
-TOP = OFF_Y + 8 * K
 INK2, MUT = (191, 211, 255), (134, 162, 214)
 FONT = HERE / "font" / "pj600.ttf"
 TEXTS = {  # nama: (teks, ukuran px, warna, y_atas versi CYD)
@@ -52,24 +49,7 @@ def arr8(name, a):
 
 
 def logo_layers():
-    a = np.asarray(Image.open(SRC).convert("RGB")).astype(float)
-    m = a.min(2)
-    alpha = np.clip((250 - m) / (250 - 90), 0, 1)
-    lab, _ = ndi.label(m < 150)
-    out = {}
-    for name, parts in LAYERS.items():
-        rgba = np.zeros(a.shape[:2] + (4,), np.uint8)
-        for cid, col in parts:
-            reg = ndi.binary_dilation(lab == cid, iterations=3)
-            rgba[reg, :3] = col
-            rgba[reg, 3] = (alpha[reg] * 255).astype(np.uint8)
-        im = Image.fromarray(rgba, "RGBA")
-        bb = im.getchannel("A").point(lambda v: 255 if v > 20 else 0).getbbox()
-        im = im.crop(bb)
-        w, h = max(1, round(im.width * S)), max(1, round(im.height * S))
-        im = im.resize((w, h), Image.LANCZOS)
-        out[name] = (im, round(CX + (bb[0] - SRC_CX) * S), round(TOP + (bb[1] - SRC_TOP) * S))
-    return out
+    return logo_layers_cyd(K, CX, OFF_Y)
 
 
 def text_layer(txt, size, col, y_cyd):
@@ -86,7 +66,7 @@ def main():
     layers = logo_layers()
     for k, (txt, sz, col, y) in TEXTS.items():
         layers[k] = text_layer(txt, sz, col, y)
-    order = ["shield", "lungs", "pill_t", "pill_b", "dot", "arc1", "arc2",
+    order = ["arch", "inner",
              "ch_a1", "ch_r", "ch_t", "ch_a2", "ch_d", "ch_c", "sub", "conn"]
 
     src = ["/* Dibuat otomatis oleh ui3d/buat_splash_watch.py - jangan diedit manual */\n#pragma once\n#include <stdint.h>\n\n",

@@ -41,3 +41,4 @@ firmware/EspCam/secrets.h
 firmware/**/arta_config.h
 firmware/**/build/
 firmware/EspCam/supabase/.temp/
+public/version.json

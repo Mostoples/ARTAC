@@ -533,6 +533,11 @@ export function complaintsView(s) {
     <section class="card">
       <div class="card-head"><h3>${icon("doc")} Laporan keluhan</h3>
         <button class="btn btn-primary btn-sm" data-act="add-complaint">${icon("plus", 15)} Keluhan baru</button></div>
+      ${s.artaId ? "" : `
+        <div class="card tight sunken mb-4"><div class="small mb-0">
+          ${icon("watch", 15)} Pasien ini <b>belum terhubung ke jam/alat ARTA-C</b>, jadi keluhan dari tombol di jam tidak tampil di sini.
+          ${isDoctor ? "Hubungkan lewat menu <b>Pasien</b> &rarr; tombol ubah data &rarr; <b>ID alat ARTA-C</b>." : "Minta dokter memilih alat untuk pasien ini."}
+          Satu alat hanya terhubung ke satu pasien.</div></div>`}
       ${complaints.length ? `<div class="col">${complaints.map((c) => `
         <div class="card tight flat">
           <div class="row between wrapx mb-2">
@@ -540,6 +545,7 @@ export function complaintsView(s) {
               <b>${esc(c.symptom)}</b>
               <span class="badge ${c.severity === "berat" ? "dang" : c.severity === "sedang" ? "warn" : "mute"}">${esc(c.severity)}</span>
               <span class="badge ${c.status === "dijawab" ? "ok" : "warn"}">${esc(c.status)}</span>
+              ${c.src === "watch" || c.watchKey ? '<span class="badge mute">jam tangan</span>' : ""}
             </div>
             <span class="tiny muted">${relTime(c.createdAt)}</span>
           </div>
@@ -716,6 +722,14 @@ export function profileView(s) {
         <span class="small muted">Pasien dalam cakupan Anda</span>
         <b class="num">${patients.length}</b>
       </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h3>${icon("bell")} Notifikasi HP</h3></div>
+      <p class="small soft">${profile.role === "pasien"
+        ? "Pengingat minum obat masuk ke HP ini walaupun aplikasi ditutup: saat jadwal tiba dan bila 15 menit belum diminum."
+        : "Pemberitahuan masuk ke HP ini bila pasien melewatkan dosis (30 menit) dan saat obat terverifikasi diminum."}</p>
+      <div id="pushCard" class="small muted">Memeriksa…</div>
     </section>
 
     <section class="card">

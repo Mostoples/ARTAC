@@ -108,15 +108,22 @@
   border-color: var(--accent);
 }
 .textarea { min-height: 96px; resize: vertical; }
-.select {
-  appearance: none;
-  background-image: linear-gradient(45deg, transparent 50%, var(--fg-soft) 50%),
-                    linear-gradient(135deg, var(--fg-soft) 50%, transparent 50%);
-  background-position: calc(100% - 20px) 55%, calc(100% - 14px) 55%;
+/* Dropdown: segitiga terbalik (▼) di kanan supaya jelas ada daftar pilihan.
+   Selektor [data-theme] ikut ditulis karena aturan tema memakai shorthand
+   `background:` yang menghapus background-image bila tidak ditegaskan ulang. */
+.select,
+[data-theme] .select,
+select:not([multiple]):not([size]) {
+  -webkit-appearance: none; appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--fg) 50%),
+                    linear-gradient(135deg, var(--fg) 50%, transparent 50%);
+  background-position: calc(100% - 22px) 50%, calc(100% - 16px) 50%;
   background-size: 6px 6px, 6px 6px;
   background-repeat: no-repeat;
-  padding-right: 38px;
+  padding-right: 40px;
+  cursor: pointer;
 }
+.select:disabled { cursor: not-allowed; opacity: .6; }
 [data-theme="glass"] .select option { background: #063241; color: var(--fg); }
 
 /* Toggle switch. The element is a full 44px tall for a comfortable tap

@@ -17,8 +17,11 @@ import {
 import {
   createSimulator, escalationFor, deviceIssues, adherenceOf,
 } from "./logic.js";
-import { watchLive, mergeLive, DEFAULT_ARTA_ID } from "./live.js";
+import { watchLive, mergeLive, mergeWatchComplaints, listDevices, watchPairing, claimDevice, DEFAULT_ARTA_ID } from "./live.js";
 import { fetchDoseEvents, VERIFY_REFRESH_MS } from "./verify.js";
+import { initPush, pushState, enablePush, disablePush, showAlarm } from "./push.js";
+
+initPush();
 
 /* ---------------- state ---------------- */
 const state = {
@@ -92,42 +95,42 @@ const DEMO_ROLES = [
 
 $("#demoBox").innerHTML = be.isDemo
   ? `<div class="row mb-4"><span class="tile-icon">${icon("eye", 18)}</span>
-      <div class="grow"><b class="small">Mode pratinjau aktif</b>
-      <div class="tiny muted">Data contoh tersimpan di peramban ini, tidak menyentuh Firestore.
-      Pilih peran untuk langsung masuk.</div></div></div>
+      <div class="grow"><b class="small">Masuk tanpa akun</b>
+      <div class="tiny muted">Pilih mode sesuai peran. Data alat, foto verifikasi, dan notifikasi HP memakai data asli
+      dari kotak obat; data pasien lain berupa contoh di peramban ini.</div></div></div>
      <div class="col" id="demoRoles">
        ${DEMO_ROLES.map((r) => `
          <button class="btn btn-ghost btn-block" data-demo-role="${r.role}" style="justify-content:flex-start">
            ${icon(r.ic, 16)}
-           <span class="grow" style="text-align:left">Masuk sebagai <b>${r.label}</b>
+           <span class="grow" style="text-align:left">Mode <b>${r.label}</b>
              <span class="tiny muted" style="display:block;font-weight:400">${esc(r.desc)}</span></span>
          </button>`).join("")}
      </div>
      <hr class="divider">
      <div class="row wrapx">
        <button class="btn btn-sm btn-ghost grow" id="resetDemo">Setel ulang data</button>
-       <button class="btn btn-sm btn-ghost grow" id="exitDemo">Keluar mode pratinjau</button>
+       <button class="btn btn-sm btn-ghost grow" id="exitDemo">Masuk dengan akun</button>
      </div>`
   : `<div class="row mb-4"><span class="tile-icon">${icon("shield", 18)}</span>
       <div class="grow"><b class="small">Terhubung ke Firebase</b>
       <div class="tiny muted">Data tersimpan pada proyek ARTA-C. Belum punya akun? Gunakan tab
-      <b>Daftar</b>, atau coba dulu dengan data contoh tanpa mendaftar.</div></div></div>
+      <b>Daftar</b>, atau masuk tanpa akun dengan memilih mode Dokter, Pengawas, atau Pasien.</div></div></div>
      <button class="btn btn-primary btn-block" id="enterDemo">
-       ${icon("eye", 16)} Coba mode pratinjau (tanpa daftar)
+       ${icon("eye", 16)} Masuk tanpa akun (Dokter / Pengawas / Pasien)
      </button>`;
 
 $("#enterDemo")?.addEventListener("click", () => setDemoMode(true));
 
 $("#exitDemo")?.addEventListener("click", async () => {
-  if (await confirmDialog("Keluar mode pratinjau",
-    "Aplikasi akan kembali memakai data Firebase. Data contoh tetap tersimpan di peramban.", "Keluar")) {
+  if (await confirmDialog("Masuk dengan akun",
+    "Aplikasi akan memakai akun Firebase Anda. Data contoh tetap tersimpan di peramban.", "Lanjut")) {
     setDemoMode(false);
   }
 });
 
 $("#resetDemo")?.addEventListener("click", async () => {
   if (await confirmDialog("Setel ulang data contoh",
-    "Seluruh perubahan pada mode pratinjau akan dikembalikan ke data awal.", "Setel ulang")) {
+    "Seluruh perubahan data contoh akan dikembalikan ke data awal.", "Setel ulang")) {
     be.resetDemo();
     location.reload();
   }
@@ -275,7 +278,7 @@ function mountShell() {
       </div></div>`;
 
   $("#simBadge").innerHTML = be.isDemo
-    ? `<span class="badge warn">Mode pratinjau</span>`
+    ? `<span class="badge warn">Mode ${esc({ dokter: "Dokter", pmo: "Pengawas", pasien: "Pasien" }[p.role] || p.role)}</span>`
     : `<span class="badge ok"><span class="dot ok live"></span>Firebase aktif</span>`;
 
   mountThemeSwitch($("#shellTheme"));
@@ -286,6 +289,7 @@ function mountShell() {
   globalSubs = stopAll(globalSubs);
   globalSubs.push(be.watchPatients(p, (list) => {
     state.patients = list.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    applyArta();
     const pick = $("#patientPick");
     pick.innerHTML = state.patients.length
       ? state.patients.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("")
@@ -352,12 +356,7 @@ function selectPatient(pid) {
       deviceOff?.(); deviceOff = null; state.device = null;
       if (devFor) deviceOff = be.watchDevice(devFor, (d) => { state.device = d; render(); });
     }
-    const aid = artaIdOf(p);
-    if (aid !== state.artaId) {
-      state.artaId = aid;
-      liveOff?.(); liveOff = null; state.live = null;
-      if (aid) liveOff = watchLive(aid, (l) => { state.live = l; render(); });
-    }
+    applyArta();
     render();
   }));
   subs.push(be.watchSchedules(pid, (r) => { state.schedules = r; render(); }));
@@ -372,13 +371,12 @@ function selectPatient(pid) {
 async function loadVerify() {
   const pid = state.activeId;
   if (!pid) return;
-  if (be.isDemo) { state.verify = { demo: true, events: [] }; render(); return; }
   const seq = ++verifySeq;
   state.verify = { ...(state.verify || { events: [] }), loading: true };
   render();
   let next;
   try {
-    const r = await fetchDoseEvents(pid);
+    const r = await fetchDoseEvents(pid, 20, be.isDemo ? (state.artaId || DEFAULT_ARTA_ID) : null);
     next = { cam: r.cam, events: r.events || [], at: Date.now() };
   } catch (e) {
     next = { ...(state.verify || {}), loading: false, error: e.message || String(e) };
@@ -393,11 +391,43 @@ setInterval(() => {
   if (state.view === "alat" && state.activeId && !document.hidden) loadVerify();
 }, VERIFY_REFRESH_MS);
 
-/** RTDB device id for a patient: its own field, else the demo patient's default unit. */
+/** Who holds each device set (RTDB /pairing/<artaId> = patient id), real accounts only. */
+let pairing = {};
+watchPairing((m) => { pairing = m; applyArta(); render(); });
+
+/** RTDB device id for a patient. One device set belongs to one patient at a time:
+    - real accounts: the patient's own field, honoured only while /pairing names this patient,
+      so pairing it to someone else disconnects the previous holder even across doctors;
+    - preview mode: the patient's own field, else the prototype unit as long as no sample
+      patient has claimed it. */
 function artaIdOf(p) {
   if (!p) return null;
-  if (p.artaId) return String(p.artaId).trim();
-  return be.isDemo && p.deviceId === "dev-ARTAC-0071" ? DEFAULT_ARTA_ID : null;
+  const own = p.artaId ? String(p.artaId).trim() : null;
+  if (be.isDemo) {
+    if (own) return own;
+    return (state.patients || []).some((x) => x.artaId === DEFAULT_ARTA_ID) ? null : DEFAULT_ARTA_ID;
+  }
+  if (!own) return null;
+  const holder = pairing[own];
+  return !holder || holder === p.id ? own : null;
+}
+
+/** (Re)subscribes live hardware data when the selected patient's device changes. */
+function applyArta() {
+  const aid = artaIdOf(state.patient);
+  if (aid === state.artaId) return;
+  state.artaId = aid;
+  liveOff?.(); liveOff = null; state.live = null;
+  if (aid) liveOff = watchLive(aid, (l) => { state.live = l; render(); });
+}
+
+/** Pairs a device set to one patient: every other patient listing it is cleared. */
+async function pairDevice(pid, artaId) {
+  if (!artaId) return [];
+  const others = (state.patients || []).filter((p) => p.id !== pid && p.artaId === artaId);
+  for (const p of others) await be.updatePatient(p.id, { artaId: null });
+  if (!be.isDemo) await claimDevice(artaId, pid);
+  return others.map((p) => p.name);
 }
 
 // online/offline badges depend on the clock, so repaint while live data is shown
@@ -425,7 +455,11 @@ function render() {
     $$("#sideNav a").forEach((a) => a.classList.toggle("active", a.dataset.nav === state.view));
 
     const host = $("#content");
-    host.innerHTML = nav.render({ ...state, device: mergeLive(state.device, state.live) });
+    host.innerHTML = nav.render({
+      ...state,
+      device: mergeLive(state.device, state.live),
+      complaints: mergeWatchComplaints(state.complaints, state.live),
+    });
 
     // Live subscriptions repaint often. Full entrance choreography runs
     // only when the user actually navigates, so incoming telemetry does
@@ -489,10 +523,39 @@ document.addEventListener("click", (e) => {
   handleAction(act, id, btn);
 });
 
+/* Kartu "Notifikasi HP" di Profil: status langganan Web Push + tombol */
+async function mountPushCard() {
+  const el = $("#pushCard");
+  if (!el) return;
+  const st = await pushState();
+  const btn = (act, label, cls = "btn-primary") => `<button class="btn ${cls}" type="button" data-act="${act}">${label}</button>`;
+  el.innerHTML = {
+    "ios-install": "Di iPhone: buka menu <b>Bagikan</b> → <b>Tambahkan ke Layar Utama</b>, lalu buka ARTA-C dari ikon itu untuk mengaktifkan notifikasi (iOS 16.4 ke atas).",
+    unsupported: "Browser ini tidak mendukung notifikasi. Gunakan Chrome di Android.",
+    "no-key": "Notifikasi belum disiapkan di server (kunci VAPID kosong di js/push.js).",
+    denied: "Izin notifikasi diblokir. Buka pengaturan situs di browser dan izinkan Notifikasi.",
+    on: `<div class="row between wrapx"><span class="badge ok">Aktif di HP ini</span><span class="row">${btn("push-test", "Uji alarm", "btn-ghost")}${btn("push-off", "Matikan", "btn-ghost")}</span></div>`,
+    off: btn("push-on", "Aktifkan notifikasi"),
+  }[st];
+}
+
 async function handleAction(act, id, btn) {
   const p = state.patient;
   try {
     switch (act) {
+      case "push-on":
+        btn.disabled = true;
+        try {
+          await enablePush(state.patients.map((x) => x.id),
+            be.isDemo ? { artaId: state.artaId || DEFAULT_ARTA_ID, role: state.profile.role } : null);
+        } finally { btn.disabled = false; }
+        toast("Notifikasi aktif di HP ini.", "ok");
+        return mountPushCard();
+      case "push-off":
+        await disablePush(be.isDemo);
+        toast("Notifikasi dimatikan.", "info");
+        return mountPushCard();
+      case "push-test": return showAlarm({ event: "alarm" });
       case "verify-refresh": return loadVerify();
       case "verify-photo": {
         const ev = state.verify?.events?.find((x) => String(x.id) === id);
@@ -570,7 +633,7 @@ async function handleAction(act, id, btn) {
         return;
 
       case "add-complaint": return complaintDialog();
-      case "reply-complaint": return replyDialog(state.complaints.find((x) => x.id === id));
+      case "reply-complaint": return replyDialog(mergeWatchComplaints(state.complaints, state.live).find((x) => x.id === id));
 
       case "print-report": window.print(); return;
       default: return;
@@ -591,6 +654,28 @@ async function consumePills(n) {
 /* ============================================================
    DIALOGS
    ============================================================ */
+/* Fills the "ID alat" picker with the device sets found in RTDB, marking the
+   ones another patient already uses so one set is not paired twice by mistake. */
+async function fillDevicePicker(root, d) {
+  const sel = root.querySelector("#fArta"), hint = root.querySelector("#fArtaHint");
+  const devices = await listDevices();
+  if (!sel.isConnected) return;
+  const usedBy = new Map();
+  for (const p of state.patients || []) if (p.artaId && p.id !== d.id) usedBy.set(p.artaId, p.name);
+  const cur = d.artaId || "";
+  const opts = devices.map(({ id, parts }) => {
+    const who = usedBy.get(id);
+    const label = `${id}${parts.length ? ` (${parts.join(", ")})` : ""}${who ? ` · dipakai ${who}, akan dilepas` : ""}`;
+    return `<option value="${esc(id)}"${id === cur ? " selected" : ""}>${esc(label)}</option>`;
+  });
+  if (cur && !devices.some((x) => x.id === cur))
+    opts.push(`<option value="${esc(cur)}" selected>${esc(cur)} (belum pernah mengirim data)</option>`);
+  sel.innerHTML = `<option value="">Tanpa alat</option>${opts.join("")}`;
+  hint.textContent = devices.length
+    ? "Daftar diambil dari alat yang pernah mengirim data ke Firebase. Pilih satu set alat untuk pasien ini."
+    : "Belum ada alat yang terbaca. Nyalakan jam, kotak obat, atau kamera lalu buka form ini lagi.";
+}
+
 function patientDialog(existing) {
   const isNew = !existing;
   const d = existing || {};
@@ -633,8 +718,11 @@ function patientDialog(existing) {
         <div class="field"><label for="fStart">Mulai pengobatan</label>
           <input class="input" id="fStart" type="date" value="${dateInput(d.startDate)}"></div>
         <div class="field" style="grid-column:1/-1"><label for="fArta">ID alat ARTA-C</label>
-          <input class="input num" id="fArta" value="${esc(d.artaId || "")}" placeholder="${DEFAULT_ARTA_ID}" pattern="[A-Za-z0-9_-]{3,40}">
-          <span class="hint">Sama dengan ARTA_PATIENT_ID di arta_config.h pada Layar, ESP32-CAM, dan Smartwatch.</span></div>
+          <select class="select" id="fArta">
+            <option value="">Tanpa alat</option>
+            ${d.artaId ? `<option value="${esc(d.artaId)}" selected>${esc(d.artaId)}</option>` : ""}
+          </select>
+          <span class="hint" id="fArtaHint">Memuat daftar alat…</span></div>
         <div class="field" style="grid-column:1/-1"><label for="fPmo">Pengawas minum obat</label>
           <input class="input" id="fPmo" value="${esc((d.pmoNames || []).join(", "))}" placeholder="Nama pengawas, mis. keluarga atau kader">
           <span class="hint">Untuk penautan akun pengawas, gunakan email akun mereka pada kolom di bawah.</span></div>
@@ -644,6 +732,7 @@ function patientDialog(existing) {
     footer: `<button class="btn btn-ghost" data-close>Batal</button>
              <button class="btn btn-primary" id="savePat">${isNew ? "Simpan pasien" : "Simpan perubahan"}</button>`,
     onMount(root, close) {
+      fillDevicePicker(root, d);
       root.querySelector("#savePat").addEventListener("click", async () => {
         const form = root.querySelector("#patForm");
         if (!form.reportValidity()) return;
@@ -663,7 +752,7 @@ function patientDialog(existing) {
           regimen: root.querySelector("#fRegimen").value,
           phase: root.querySelector("#fPhase").value,
           startDate: new Date(root.querySelector("#fStart").value || Date.now()).getTime(),
-          artaId: root.querySelector("#fArta").value.trim() || null,
+          artaId: root.querySelector("#fArta").value || null,
           pmoNames,
         };
 
@@ -676,6 +765,7 @@ function patientDialog(existing) {
             if (match && !pmoIds.includes(match.id)) pmoIds = [...pmoIds, match.id];
             else if (!match) toast("Akun pengawas dengan email tersebut belum ditemukan.", "warn", 5000);
           }
+          const released = (n) => n.length && toast(`Alat ${data.artaId} dilepas dari ${n.join(", ")}.`, "warn", 5000);
           if (isNew) {
             const newId = await be.createPatient({
               ...data,
@@ -683,12 +773,14 @@ function patientDialog(existing) {
               doctorName: state.profile.name,
               pmoIds,
             });
+            released(await pairDevice(newId, data.artaId));
             toast("Pasien baru tersimpan.", "ok");
             close();
             selectPatient(newId);
             location.hash = "jadwal";
           } else {
             await be.updatePatient(existing.id, { ...data, pmoIds });
+            released(await pairDevice(existing.id, data.artaId));
             toast("Data pasien diperbarui.", "ok");
             close();
           }
@@ -871,7 +963,14 @@ function replyDialog(c) {
         const form = root.querySelector("#rpForm");
         if (!form.reportValidity()) return;
         try {
-          await be.respondComplaint(c.id, {
+          let cid = c.id;
+          if (c.src === "watch") {                 // watch complaints live in RTDB: answer via a Firestore copy
+            cid = await be.addComplaint({
+              patientId: state.patient.id, symptom: c.symptom, severity: c.severity,
+              note: c.note, watchKey: c.watchKey,
+            });
+          }
+          await be.respondComplaint(cid, {
             response: root.querySelector("#rText").value.trim(),
             respondedBy: state.profile.name,
           });
@@ -914,6 +1013,7 @@ function afterRender() {
   const pf = $("#profileForm");
   if (pf) {
     mountThemeSwitch($("#profileTheme"));
+    mountPushCard();
     pf.addEventListener("submit", async (e) => {
       e.preventDefault();
       const patch = {

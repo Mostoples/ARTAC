@@ -17,7 +17,13 @@ export const VERIFY_REFRESH_MS = 60e3;
  * Riwayat verifikasi untuk satu pasien Firestore.
  * Hasil: { cam, events: [{ id, at, path, url }] } — terbaru dulu.
  */
-export async function fetchDoseEvents(pid, limit = 20) {
+export async function fetchDoseEvents(pid, limit = 20, demoArta = null) {
+  if (demoArta) {                                     // mode pratinjau: tanpa login, alat prototipe saja
+    const r = await fetch(`${HISTORY_URL}?demo=1&arta=${encodeURIComponent(demoArta)}&limit=${limit}`);
+    const body = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(body?.error || `Supabase menjawab ${r.status}`);
+    return body;
+  }
   const user = auth.currentUser;
   if (!user) throw new Error("Masuk dengan akun Firebase untuk melihat foto verifikasi.");
   const token = await user.getIdToken();

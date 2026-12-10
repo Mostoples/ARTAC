@@ -5,12 +5,13 @@
      /arta/<artaId>/room       <- ESP32-CAM   (suhu & kelembapan ruang, via Layar)
      /arta/<artaId>/watch      <- Smartwatch  (vital, baterai, langkah, EDA, kesepian terakhir)
      /arta/<artaId>/lonely/<ts><- Smartwatch  (riwayat kuesioner kesepian UCLA-3)
+     /arta/<artaId>/keluhan/<ts>_<n> <- Smartwatch (tombol keluhan & SOS)
    Rules: database.rules.json (read-only for the web).
    ============================================================ */
 
 import { app } from "./firebase-config.js";
 import {
-  getDatabase, ref, onValue, query, limitToLast,
+  getDatabase, ref, onValue, query, limitToLast, set, serverTimestamp,
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
 
 const RTDB_URL = "https://arta-id-default-rtdb.asia-southeast1.firebasedatabase.app";
@@ -41,7 +42,7 @@ const FRESH = { watch: 90e3, room: 60e3, dispenser: 30e3 };
 export function watchLive(artaId, cb) {
   if (!artaId) { cb(null); return () => {}; }
   const base = `arta/${artaId}`;
-  const s = { watch: null, room: null, dispenser: null, lonely: [], seen: {}, error: null };
+  const s = { watch: null, room: null, dispenser: null, lonely: [], keluhan: [], seen: {}, error: null };
   let lastSeq = null;
   const emit = () => cb({ ...s, seen: { ...s.seen } });
   const fail = (e) => { s.error = e?.message || String(e); emit(); };
@@ -70,6 +71,12 @@ export function watchLive(artaId, cb) {
       s.lonely = rows.filter((r) => r && r.ts).sort((a, b) => b.ts - a.ts);
       emit();
     }, fail),
+    onValue(query(ref(rtdb, `${base}/keluhan`), limitToLast(50)), (snap) => {
+      const rows = [];
+      snap.forEach((c) => { const v = c.val(); if (v && v.ts) rows.push({ ...v, key: c.key }); });
+      s.keluhan = rows.sort((a, b) => b.ts - a.ts);
+      emit();
+    }, fail),
   ];
   return () => offs.forEach((off) => off());
 }
@@ -95,10 +102,84 @@ export function mergeLive(device, live) {
     d.alarmOn = disp.state === 2;
   }
   if (room && Number.isFinite(room.suhu)) { d.tempC = room.suhu; d.humidity = Math.round(room.lembap ?? d.humidity ?? 0); }
-  if (d.battery == null) d.battery = "–";          // the box does not report its battery yet
+  d.battery = "–";                                 // the box does not report its battery yet (no sample value)
   const seen = Math.max(live.seen.dispenser || 0, live.seen.room || 0);
   if (seen) d.lastSeen = seen;
   d.online = isFresh(live, "dispenser") || isFresh(live, "room");
   d.live = true;
   return d;
+}
+
+/* Watch complaint buttons -> rows shaped like Firestore complaints. */
+const WATCH_SYM = {
+  nausea_vomiting:     ["Mual / muntah", "sedang"],
+  dizzy_weak:          ["Pusing / lemas", "sedang"],
+  itch_rash:           ["Gatal / ruam", "ringan"],
+  shortness_of_breath: ["Sesak napas", "berat"],
+};
+const DAY = 864e5;
+
+/**
+ * Merges complaints sent from the smartwatch (RTDB) into the Firestore list.
+ * A watch complaint the doctor already answered lives on as a Firestore doc
+ * carrying its watchKey, so it is shown once.
+ */
+export function mergeWatchComplaints(complaints, live) {
+  const rows = live?.keluhan;
+  if (!rows?.length) return complaints;
+  const answered = new Set(complaints.map((c) => c.watchKey).filter(Boolean));
+  const watch = rows.filter((r) => !answered.has(r.key)).map((r) => {
+    const sos = r.type === "sos";
+    const [symptom, severity] = sos ? ["SOS dari jam tangan", "berat"] : (WATCH_SYM[r.v] || [r.v, "sedang"]);
+    const at = r.ts * 1000;
+    return {
+      id: `watch-${r.key}`, src: "watch", watchKey: r.key, symptom, severity,
+      status: Date.now() - at < DAY ? "baru" : "tercatat",
+      note: sos ? "Pasien menekan SOS di jam tangan." : "Dikirim pasien lewat jam tangan.",
+      response: "", createdAt: at,
+    };
+  });
+  const t = (c) => (c.createdAt?.toMillis ? c.createdAt.toMillis() : +new Date(c.createdAt || 0));
+  return [...complaints, ...watch].sort((a, b) => t(b) - t(a));
+}
+
+/* Parts a device set may report, with the label the patient form shows. */
+const PARTS = [["watch", "jam tangan"], ["dispenser", "kotak obat"], ["room", "kamera"]];
+
+/**
+ * Device IDs that have sent anything to RTDB, for the patient form's picker.
+ * Uses the REST shallow query, so only keys travel, never the readings.
+ * Returns [{ id, parts: ["jam tangan", ...] }] sorted by id; [] when unreachable.
+ */
+export async function listDevices() {
+  const keys = async (path) => {
+    const r = await fetch(`${RTDB_URL}/${path}.json?shallow=true`, { cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return Object.keys((await r.json()) || {});
+  };
+  try {
+    const ids = await keys("arta");
+    const rows = await Promise.all(ids.map(async (id) => {
+      const have = await keys(`arta/${encodeURIComponent(id)}`).catch(() => []);
+      return { id, parts: PARTS.filter(([k]) => have.includes(k)).map(([, t]) => t) };
+    }));
+    return rows.sort((a, b) => a.id.localeCompare(b.id));
+  } catch { return []; }
+}
+
+/**
+ * Device ownership: /pairing/<artaId> = { pid, at }. cb gets { artaId: pid }.
+ * Readable by anyone (the web checks it before showing a device's data).
+ */
+export function watchPairing(cb) {
+  return onValue(ref(rtdb, "pairing"), (snap) => {
+    const m = {};
+    snap.forEach((c) => { const v = c.val(); if (v?.pid) m[c.key] = v.pid; });
+    cb(m);
+  }, () => cb({}));
+}
+
+/** Makes pid the only holder of artaId (needs a signed-in account). */
+export function claimDevice(artaId, pid) {
+  return set(ref(rtdb, `pairing/${artaId}`), { pid, at: serverTimestamp() });
 }

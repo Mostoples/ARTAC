@@ -2,7 +2,18 @@
   "rules": {
     ".read": false,
     ".write": false,
+    "pairing": {
+      ".read": true,
+      "$artaId": {
+        ".write": "auth != null",
+        ".validate": "newData.hasChildren(['pid', 'at'])",
+        "pid": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 64" },
+        "at":  { ".validate": "newData.val() == now" },
+        "$other": { ".validate": false }
+      }
+    },
     "arta": {
+      ".read": true,
       "TBC-2026-089": {
         ".read": true,
 
@@ -32,6 +43,18 @@
             "q2":     { ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 3" },
             "q3":     { ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 3" },
             "lonely": { ".validate": "newData.isBoolean()" },
+            "$other": { ".validate": false }
+          }
+        },
+
+        "keluhan": {
+          "$k": {
+            ".write": "newData.exists()",
+            ".validate": "newData.hasChildren(['ts', 'type', 'v']) && $k.beginsWith(newData.child('ts').val() + '_')",
+            "ts":   { ".validate": "newData.isNumber() && newData.val() > 1600000000" },
+            "n":    { ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() < 100" },
+            "type": { ".validate": "newData.isString() && (newData.val() == 'symptom' || newData.val() == 'sos')" },
+            "v":    { ".validate": "newData.isString() && newData.val().length <= 32" },
             "$other": { ".validate": false }
           }
         },

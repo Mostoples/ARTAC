@@ -73,6 +73,7 @@ html[data-theme="glass"] .stat .value { background: linear-gradient(135deg, #FFF
   background: var(--grad3d) !important; color: #fff !important; box-shadow: 0 10px 22px rgba(47, 123, 255, .35) !important;
 }
 .mark { background: var(--grad3d) !important; box-shadow: 0 10px 22px rgba(47, 123, 255, .35); }
+.mark img { filter: brightness(0) invert(1); }   /* logo putih di atas petak gradien biru */
 .brand .txt em { color: var(--accent); }
 
 /* batang progres & grafik bergradien dengan sorotan atas (kesan volume) */

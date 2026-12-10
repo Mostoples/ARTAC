@@ -18,7 +18,7 @@
         "headers": [
           {
             "key": "Cache-Control",
-            "value": "max-age=3600"
+            "value": "no-cache"
           }
         ]
       },
@@ -30,7 +30,19 @@
             "value": "no-cache"
           }
         ]
+      },
+      {
+        "source": "/version.json",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-store"
+          }
+        ]
       }
+    ],
+    "predeploy": [
+      "node tools/gen-version.js"
     ]
   },
   "firestore": {

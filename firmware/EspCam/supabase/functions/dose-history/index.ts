@@ -8,6 +8,9 @@
 //      firestore.rules (dokter / PMO / pasien yang bersangkutan) menentukan boleh tidaknya.
 //   3. ID kamera diambil dari field pasien "camId", atau dari CAM_MAP[artaId].
 //
+// Mode pratinjau web (tanpa login): GET ?arta=<ID alat>&demo=1 -> foto kamera alat prototipe di CAM_MAP.
+//   Siapa pun yang membuka pratinjau dapat melihat foto ini. Matikan dengan secret DEMO_PHOTOS=0.
+//
 // Deploy:  npx supabase functions deploy dose-history --no-verify-jwt --project-ref <ref>
 // Secret opsional:  CAM_MAP  JSON {"<artaId>":"<DEVICE_ID kamera>"}  (bawaan di bawah)
 import { createClient } from "npm:@supabase/supabase-js@2";
@@ -34,7 +37,15 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
   if (req.method !== "GET") return json({ error: "GET only" }, 405);
 
+  const q = new URL(req.url).searchParams;
+  const limit = Math.min(Math.max(Number(q.get("limit")) || 20, 1), 100);
   const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+  if (!token && q.get("demo") === "1") {
+    if (Deno.env.get("DEMO_PHOTOS") === "0") return json({ error: "foto pratinjau dimatikan" }, 403);
+    const cam = CAM_MAP[q.get("arta") ?? ""] ?? "";             // hanya alat yang terdaftar di CAM_MAP
+    if (!cam) return json({ cam: null, events: [] });
+    return events(cam, limit);
+  }
   if (!token) return json({ error: "login diperlukan" }, 401);
   try {
     await jwtVerify(token, jwks, {
@@ -45,9 +56,7 @@ Deno.serve(async (req) => {
     return json({ error: "token tidak sah" }, 401);
   }
 
-  const q = new URL(req.url).searchParams;
   const pid = q.get("pid") ?? "";
-  const limit = Math.min(Math.max(Number(q.get("limit")) || 20, 1), 100);
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(pid)) return json({ error: "pid tidak valid" }, 400);
 
   // Firestore memeriksa hak akses pengguna atas pasien ini
@@ -61,7 +70,10 @@ Deno.serve(async (req) => {
   const artaId: string = f.artaId?.stringValue ?? "";
   const cam: string = f.camId?.stringValue || CAM_MAP[artaId] || "";
   if (!cam) return json({ cam: null, events: [] });
+  return events(cam, limit);
+});
 
+async function events(cam: string, limit: number) {
   const sb = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
   const { data, error } = await sb.from("dose_events")
     .select("id, device_id, photo_path, created_at")
@@ -80,4 +92,4 @@ Deno.serve(async (req) => {
     cam,
     events: rows.map((r) => ({ id: r.id, at: r.created_at, path: r.photo_path, url: urls.get(r.photo_path) ?? null })),
   });
-});
+}

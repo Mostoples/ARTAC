@@ -105,6 +105,7 @@ static const char* BOX_NAME   = "SmartMedBox"; // nama BLE kotak obat
 #define BOX_LOST_MS         15000   // tidak terdengar > 15 dtk = putus
 #define DOUBLE_DOSE_HOURS      12
 #define SOS_COUNTDOWN_S         5
+#define DEMO_EDA                1   // 1 = EDA dummy bergerak (rentang normal) selama sensor GSR belum terpasang
 #define DEMO_VITALS             0   // 1 = nilai biometrik & langkah simulasi (untuk uji tanpa sensor)
 #define TEMP_OFFSET_C         0.0f  // koreksi suhu kulit -> perkiraan suhu tubuh (kalibrasi dengan termometer)
 // ---- Profil pasien untuk hitung aktivitas (ubah lewat serial: "profile BB TB") ----
@@ -739,8 +740,13 @@ static void readVitals() {
   bool edaOk = eda::d.at && now - eda::d.at < EDA_STALE;
   edaUs = edaOk || eda::d.contact ? eda::d.us : -1;
   stressLvl = edaOk ? eda::d.stress : -1;
-#if DEMO_VITALS
-  if (!eda::d.has) { edaUs = 4.0f + 1.5f * sin(millis() / 20000.0); stressLvl = edaUs > 5 ? 1 : 0; }
+#if DEMO_EDA
+  if (!eda::d.has && vit::d.finger && hr > 0) {   // dummy: hanya saat MAX30102 mendeteksi tangan & BPM terbaca; level stres mengikuti BPM
+    float t = millis() / 1000.0f, w = 0.9f * sinf(t / 4.0f) + 0.4f * sinf(t / 1.7f);   // gerakan halus
+    if (hr <= 100)      { stressLvl = 0; edaUs = 3.2f + 0.6f * w;  eda::d.scrPerMin = 1.4f + 0.5f * sinf(t / 6.0f); }   // BPM normal -> Tenang
+    else if (hr <= 120) { stressLvl = 1; edaUs = 6.5f + 0.9f * w;  eda::d.scrPerMin = 3.5f + 0.8f * sinf(t / 6.0f); }   // BPM agak tinggi -> Sedang
+    else                { stressLvl = 2; edaUs = 10.5f + 1.2f * w; eda::d.scrPerMin = 7.0f + 1.0f * sinf(t / 6.0f); }   // BPM tinggi -> Stres tinggi
+  }
 #endif
 }
 
@@ -1324,6 +1330,10 @@ static void drawFeel(bool full) {
   if (stressLvl >= 0) { lv = eda::label(stressLvl); lc = STRESS_C[stressLvl]; }
   else { lv = eda::d.measuring ? "Mengukur..." : "--"; lc = COL_SUB; }
   if (edaUs > 0) snprintf(u, sizeof u, "%.1f uS", edaUs); else strcpy(u, "");
+#if DEMO_EDA
+  if (!eda::d.has && edaUs <= 0) strcpy(sub, "Tempelkan jari ke sensor");
+  else
+#endif
   if (!eda::d.has && edaUs <= 0) strcpy(sub, "Sensor GSR tidak ada");
   else if (eda::d.measuring && !eda::d.contact) strcpy(sub, "Tempelkan sensor ke kulit");
   else if (stressLvl >= 0) snprintf(sub, sizeof sub, "%.1f respons / menit", (float)eda::d.scrPerMin);
@@ -1400,7 +1410,7 @@ static void quizAnswer(int v) {
 static void drawAlarm(bool flash) {
   time_t now = time(nullptr); struct tm lt; localtime_r(&now, &lt);
   int ph = alarmPhase(now);
-  uint16_t bg = (ph > 0 && flash) ? C565(60, 8, 10) : COL_BG, ac = ph == 0 ? COL_ORANGE : COL_ARED;
+  uint16_t bg = ph > 0 ? C565(60, 8, 10) : COL_BG, ac = ph == 0 ? COL_ORANGE : COL_ARED;
   gfx->fillScreen(bg);
   aaDisc(120, 56, 40, ac, bg);
   drawCapsule(120, 56, 50, 24, C565(40, 30, 20), COL_TXT);
@@ -1452,14 +1462,16 @@ static void drawProx() {
   pill(PX_CLOSE, "Tutup", COL_CARD2, COL_TXT, COL_BG, AA_16);
 }
 
-static void drawSos(int left) {
+static void drawSos(int left, bool full = true) {
+  if (full) {
   gfx->fillScreen(COL_BG);
   aaText("Kirim SOS", 120, 38, AA_26, COL_TXT, COL_BG);
   aaText("ke PMO?", 120, 66, AA_26, COL_ARED, COL_BG);
+  }
   aaRing(120, 126, 46, 12, (float)left / SOS_COUNTDOWN_S, COL_ARED, T_RED, COL_BG);
   char b[4]; snprintf(b, 4, "%d", left);
   aaText(b, 120, 140, AA_32, COL_TXT, COL_BG);
-  pill(SOS_YES, "Kirim Sekarang", COL_ARED, COL_TXT, COL_BG); pill(SOS_NO, "Batal", COL_CARD2, COL_TXT, COL_BG);
+  if (full) { pill(SOS_YES, "Kirim Sekarang", COL_ARED, COL_TXT, COL_BG); pill(SOS_NO, "Batal", COL_CARD2, COL_TXT, COL_BG); }
 }
 
 static void drawToast() {
@@ -1497,7 +1509,7 @@ static void secondTick() {
       escFor = activeDose; prefs.putLong64("esc", (int64_t)escFor);
       queueEvent("escalate_pmo", "T+20_no_response");
     }
-    if (ov < OV_ALARM && !(ov == OV_TOAST && ms - ovSince < 3500)) setOverlay(OV_ALARM);   // notifikasi terus tampil sampai obat diambil
+    if (ov < OV_ALARM && !(ov == OV_TOAST && ms - ovSince < 3500) && (int32_t)(ms - alarmHiddenUntil) >= 0) setOverlay(OV_ALARM);   // notifikasi terus tampil sampai obat diambil
   } else if (ov == OV_ALARM) clearOverlay();
 
   // --- Peringatan kotak tertinggal ---
@@ -1524,7 +1536,7 @@ static void secondTick() {
   if (ov == OV_SOS) {
     int left = SOS_COUNTDOWN_S - (int)((ms - ovSince) / 1000);
     if (left <= 0) { queueEvent("sos", "auto_confirmed"); toast("SOS Terkirim", COL_RED); }
-    else drawSos(left);
+    else drawSos(left, false);   // parsial: cincin+angka saja, supaya sentuhan tidak terblokir
   }
 
   // --- Haptic ---
@@ -1599,7 +1611,7 @@ static void secondTick() {
 static void onTap(int x, int y) {
   switch (ov) {
     case OV_ALARM:
-      if (hit(AL_MUTE, x, y)) { hapticMuteUntil = millis() + 60000; hapticSet(H_NONE); }
+      if (hit(AL_MUTE, x, y)) { hapticMuteUntil = alarmHiddenUntil = millis() + 60000; hapticSet(H_NONE); clearOverlay(); }   // Diam: getar & layar alarm disembunyikan 60 dtk
       else if (hit(AL_MENU, x, y)) { setOverlay(OV_SOS); hapticSet(H_ONESHOT_PROX); }
       return;
     case OV_PROX: {
@@ -1625,11 +1637,11 @@ static void onTap(int x, int y) {
     default: break;
   }
   if (page == 1) {
+    if (hit(SYM_OK, x, y)) { queueEvent("symptom", "none"); toast("Baik-baik saja", COL_AGREEN, 4, "Tercatat"); return; }
     for (int i = 0; i < 4; i++) if (hit(SYM_R[i], x, y)) {
       queueEvent("symptom", SYM_VAL[i]); toast(SYM_L1[i], SYM_C[i], i, "Terkirim ke PMO");
       return;
     }
-    if (hit(SYM_OK, x, y)) { queueEvent("symptom", "none"); toast("Baik-baik saja", COL_AGREEN, 4, "Tercatat"); }
   } else if (page == 0) {
     if (x < 116 && y > 150) vitalTap = true;
   } else if (page == 2) {
@@ -1936,8 +1948,13 @@ void loop() {
     else if (page == 2) drawVitals(redraw);
     else drawFeel(redraw);
   } else {
-    bool urgent = (ov == OV_DANGER) || (ov == OV_ALARM && activeDose && alarmPhase(time(nullptr)) > 0);
-    bool tick = (ms - lastOvDraw > (ov == OV_ALARM ? 1000 : 60000)) || (urgent && flash != lastFlash);
+    bool urgent = (ov == OV_DANGER);
+    bool tick = (ms - lastOvDraw > 60000) || (urgent && flash != lastFlash);
+    if (ov == OV_ALARM) {   // gambar ulang hanya saat fase/menit berubah: render AA di C6 (tanpa FPU) lambat & memblokir sentuhan
+      static int lastSig = -1; time_t n = time(nullptr);
+      int sig = alarmPhase(n) * 100000 + (int)((n - activeDose) / 60);
+      if (sig != lastSig) { lastSig = sig; tick = true; }
+    }
     if (redraw || tick) {
       lastOvDraw = ms;
       switch (ov) {
